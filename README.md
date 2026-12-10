@@ -20,7 +20,8 @@ working during a stream.
 - [x] **Native client** — `tv/src/` (C++17, libdatachannel, libcurl). The same streaming core
   builds for the desktop (`xboxstream stream` writes H.264 to a file) and the TV, where the
   app streams 1080p60 from the console to the hardware decoder.
-- [ ] Audio on the TV (Opus → PCM; NDL on webOS 4 doesn't take Opus)
+- [x] **Audio** — Opus decoded to 48 kHz PCM (libopus, with loss concealment) and played through
+  NDL; packet loss on video is recovered with NACK/RTX.
 - [ ] Sign-in screen on the TV (tokens currently copied to `$HOME/conf/tokens.json`)
 - [ ] webOS app packaging (sign-in screen, console picker, remote → gamepad mapping)
 
@@ -39,13 +40,14 @@ show the Xbox UI, including the signed-in account, and are git-ignored.
 ## Building for the TV
 
 ```sh
-tools/fetch-deps.sh                     # libdatachannel, SS4S, webOS SDL2 into third_party/
+tools/fetch-deps.sh                     # libdatachannel, SS4S, Opus, webOS SDL2 into third_party/
+tools/build-deps.sh                     # libdatachannel (host + TV), static libopus (TV)
 TC=~/toolchains/arm-webos-linux-gnueabi_sdk-buildroot
 cmake -S tv -B build/tv-webos -G Ninja -DCMAKE_TOOLCHAIN_FILE=$TC/share/buildroot/toolchainfile.cmake -DCMAKE_BUILD_TYPE=Release
 cmake --build build/tv-webos --target xboxstream
-tools/stage-app.sh 0.1.0 xboxstream                                 # -> build/stage
+tools/stage-app.sh 0.2.0 xboxstream                                 # -> build/stage
 tools/make-ipk.sh build/stage build                                 # -> build/*.ipk
-tools/tv-install.sh build/com.tdgalea.xboxstream_0.1.0_arm.ipk      # needs `ssh tv`
+tools/tv-install.sh build/com.tdgalea.xboxstream_0.2.0_arm.ipk      # needs `ssh tv`
 ```
 
 webOS notes learned the hard way:

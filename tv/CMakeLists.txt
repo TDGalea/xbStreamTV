@@ -27,10 +27,21 @@ set(LibDataChannel_DIR ${LDC_PREFIX}/lib/cmake/LibDataChannel)
 find_package(LibDataChannel REQUIRED)
 find_package(CURL REQUIRED)
 
+# Opus decoder: static build in install-webos for the TV, system libopus-dev on the desktop.
+if (XS_TARGET_WEBOS)
+    set(Opus_DIR ${LDC_PREFIX}/lib/cmake/Opus)
+    find_package(Opus REQUIRED)
+    set(XS_OPUS Opus::opus)
+else ()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
+    set(XS_OPUS PkgConfig::OPUS)
+endif ()
+
 # Shared streaming core: sign-in, xHome REST, WebRTC session and console handshake.
-add_library(xs_core STATIC src/http.cpp src/auth.cpp src/stream.cpp src/rtp_recovery.cpp)
+add_library(xs_core STATIC src/http.cpp src/auth.cpp src/stream.cpp src/rtp_recovery.cpp src/audio_decoder.cpp)
 target_include_directories(xs_core PUBLIC src ${TP}/libdatachannel/deps/json/include)
-target_link_libraries(xs_core PUBLIC LibDataChannel::LibDataChannel CURL::libcurl)
+target_link_libraries(xs_core PUBLIC LibDataChannel::LibDataChannel CURL::libcurl ${XS_OPUS})
 target_compile_options(xs_core PRIVATE -Wall -Wextra)
 
 if (NOT XS_TARGET_WEBOS)

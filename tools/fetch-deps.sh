@@ -19,6 +19,11 @@ if [[ ! -d ss4s ]]; then
     git -C ss4s submodule update -q --init --recursive
 fi
 
+# Opus decoder (the TV's NDL audio on webOS 4 takes PCM, not Opus)
+if [[ ! -d opus ]]; then
+    git clone -q --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git
+fi
+
 # SDL2 with the webOS Wayland driver (the SDK's SDL2 has only the dummy video driver)
 if [[ ! -d sdl2-webos ]]; then
     mkdir sdl2-webos

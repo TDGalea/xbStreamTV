@@ -14,6 +14,7 @@
 
 #include <SDL2/SDL.h>
 
+#include "audio_decoder.hpp"
 #include "auth.hpp"
 #include "http.hpp"
 #include "log.hpp"
@@ -79,12 +80,39 @@ public:
         }
     }
 
-    void audio_packet(const std::byte *, size_t, uint32_t) override {}  // TODO: Opus -> PCM
+    // Opus -> PCM here (NDL on webOS 4 takes PCM/AAC/AC3, not Opus), then to the TV's audio.
+    void audio_packet(const std::byte *data, size_t size, uint32_t rtp_ts) override {
+        if (audio_failed_) return;
+        if (!audio_opened_) {
+            SS4S_AudioInfo info = {};
+            info.codec = SS4S_AUDIO_PCM_S16LE;
+            info.sampleRate = AudioDecoder::kSampleRate;
+            info.numOfChannels = AudioDecoder::kChannels;
+            info.samplesPerFrame = 960;
+            info.appName = "Xbox Stream";
+            info.streamName = "Xbox";
+            int rc = SS4S_PlayerAudioOpen(player_, &info);
+            LOGI("audio", "Audio open PCM 48k stereo -> %d", rc);
+            if (rc != SS4S_AUDIO_OPEN_OK) {
+                audio_failed_ = true;
+                return;
+            }
+            audio_opened_ = true;
+        }
+        audio_.decode(data, size, rtp_ts, [this](const int16_t *pcm, int samples) {
+            size_t bytes = static_cast<size_t>(samples) * AudioDecoder::kChannels * sizeof(int16_t);
+            auto rc = SS4S_PlayerAudioFeed(player_, reinterpret_cast<const unsigned char *>(pcm), bytes);
+            if (rc != SS4S_AUDIO_FEED_OK && audio_feed_errors_++ < 10) LOGW("audio", "Feed result %d", rc);
+        });
+    }
 
     void close() {
         if (opened_) SS4S_PlayerVideoClose(player_);
-        opened_ = false;
+        if (audio_opened_) SS4S_PlayerAudioClose(player_);
+        opened_ = audio_opened_ = false;
     }
+    const AudioDecoder &audio() const { return audio_; }
+    uint64_t audio_feed_errors() const { return audio_feed_errors_; }
 
     bool take_keyframe_request() { return need_keyframe_.exchange(false); }
     bool failed() const { return failed_; }
@@ -96,6 +124,9 @@ private:
     bool opened_ = false;
     std::atomic<bool> failed_{false}, need_keyframe_{false};
     std::atomic<uint64_t> fed_{0}, errors_{0};
+    AudioDecoder audio_;
+    bool audio_opened_ = false, audio_failed_ = false;
+    std::atomic<uint64_t> audio_feed_errors_{0};
 };
 
 }  // namespace
@@ -189,6 +220,9 @@ int main(int argc, char *argv[]) {
                          (unsigned long long) s.video_frames, (unsigned long long) s.keyframes,
                          (unsigned long long) sink.fed(), (unsigned long long) sink.errors(),
                          (unsigned long long) s.audio_packets);
+                    LOGI("stats", "audio: %llu samples decoded, %llu concealed, %llu decode errors, %llu feed errors",
+                         (unsigned long long) sink.audio().decoded(), (unsigned long long) sink.audio().concealed(),
+                         (unsigned long long) sink.audio().errors(), (unsigned long long) sink.audio_feed_errors());
                     if (auto r = stream->recovery_stats())
                         LOGI("stats", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, "
                                       "%llu nacks, %llu keyframe requests",

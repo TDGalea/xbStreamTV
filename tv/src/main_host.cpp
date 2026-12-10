@@ -11,6 +11,7 @@
 #include <memory>
 #include <thread>
 
+#include "audio_decoder.hpp"
 #include "auth.hpp"
 #include "http.hpp"
 #include "log.hpp"
@@ -24,17 +25,43 @@ volatile std::sig_atomic_t g_quit = 0;
 
 class FileSink : public MediaSink {
 public:
-    explicit FileSink(const std::string &path) : out_(path, std::ios::binary) {}
+    // Video as raw Annex B H.264; audio decoded to 48 kHz stereo 16-bit WAV.
+    FileSink(const std::string &video_path, const std::string &wav_path)
+        : out_(video_path, std::ios::binary), wav_(wav_path, std::ios::binary) {
+        write_wav_header(0);
+    }
+    ~FileSink() override { write_wav_header(pcm_bytes_); }
+
     void video_frame(const std::byte *data, size_t size, bool keyframe, uint32_t) override {
         if (!started_ && !keyframe) return;  // start the file on a keyframe so it decodes cleanly
         started_ = true;
         out_.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(size));
     }
-    void audio_packet(const std::byte *, size_t, uint32_t) override {}
+    void audio_packet(const std::byte *data, size_t size, uint32_t rtp_ts) override {
+        audio_.decode(data, size, rtp_ts, [this](const int16_t *pcm, int samples) {
+            size_t bytes = static_cast<size_t>(samples) * AudioDecoder::kChannels * 2;
+            wav_.write(reinterpret_cast<const char *>(pcm), static_cast<std::streamsize>(bytes));
+            pcm_bytes_ += bytes;
+        });
+    }
+    const AudioDecoder &audio() const { return audio_; }
 
 private:
-    std::ofstream out_;
+    void write_wav_header(uint32_t data_bytes) {
+        auto put32 = [this](uint32_t v) { wav_.write(reinterpret_cast<const char *>(&v), 4); };
+        auto put16 = [this](uint16_t v) { wav_.write(reinterpret_cast<const char *>(&v), 2); };
+        wav_.seekp(0);
+        wav_.write("RIFF", 4); put32(36 + data_bytes); wav_.write("WAVEfmt ", 8);
+        put32(16); put16(1); put16(AudioDecoder::kChannels); put32(AudioDecoder::kSampleRate);
+        put32(AudioDecoder::kSampleRate * AudioDecoder::kChannels * 2); put16(AudioDecoder::kChannels * 2); put16(16);
+        wav_.write("data", 4); put32(data_bytes);
+        wav_.seekp(0, std::ios::end);
+    }
+
+    std::ofstream out_, wav_;
     bool started_ = false;
+    AudioDecoder audio_;
+    uint32_t pcm_bytes_ = 0;
 };
 
 std::string token_path() {
@@ -72,7 +99,7 @@ int main(int argc, char *argv[]) {
             void video_frame(const std::byte *, size_t, bool, uint32_t) override {}
             void audio_packet(const std::byte *, size_t, uint32_t) override {}
         } null_sink;
-        if (cmd == "stream") file = std::make_unique<FileSink>(out);
+        if (cmd == "stream") file = std::make_unique<FileSink>(out, out.substr(0, out.rfind('.')) + ".wav");
         MediaSink &sink = file ? static_cast<MediaSink &>(*file) : null_sink;
         Stream stream(auth, sink);
         auto consoles = stream.list_consoles();
@@ -101,6 +128,9 @@ int main(int argc, char *argv[]) {
                      "%llu audio packets",
              (unsigned long long) s.video_frames, (unsigned long long) s.keyframes, s.video_bytes / 1e6, dt,
              s.video_frames / dt, s.video_bytes * 8 / dt / 1e6, (unsigned long long) s.audio_packets);
+        LOGI("main", "audio: %llu samples decoded, %llu concealed, %llu errors",
+             (unsigned long long) file->audio().decoded(), (unsigned long long) file->audio().concealed(),
+             (unsigned long long) file->audio().errors());
         if (auto r = stream.recovery_stats())
             LOGI("main", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, %llu nacks, %llu plis",
                  (unsigned long long) r->packets, (unsigned long long) r->missing, (unsigned long long) r->recovered,
