@@ -17,7 +17,11 @@ working during a stream.
     console handshake and receives 1080p60 H.264 + Opus audio, saving sample frames.
 - [x] **TV video path** — `tv/src/decode_test.c` runs as an installed webOS app, opens a
   fullscreen SDL window and plays 1080p60 H.264 through the hardware decoder (SS4S `ndl-webos4`).
-- [ ] Native client for the TV (C++, libdatachannel + SS4S hardware decoding)
+- [x] **Native client** — `tv/src/` (C++17, libdatachannel, libcurl). The same streaming core
+  builds for the desktop (`xboxstream stream` writes H.264 to a file) and the TV, where the
+  app streams 1080p60 from the console to the hardware decoder.
+- [ ] Audio on the TV (Opus → PCM; NDL on webOS 4 doesn't take Opus)
+- [ ] Sign-in screen on the TV (tokens currently copied to `$HOME/conf/tokens.json`)
 - [ ] webOS app packaging (sign-in screen, console picker, remote → gamepad mapping)
 
 ## Running the proof of concept
@@ -38,17 +42,19 @@ show the Xbox UI, including the signed-in account, and are git-ignored.
 tools/fetch-deps.sh                     # libdatachannel, SS4S, webOS SDL2 into third_party/
 TC=~/toolchains/arm-webos-linux-gnueabi_sdk-buildroot
 cmake -S tv -B build/tv-webos -G Ninja -DCMAKE_TOOLCHAIN_FILE=$TC/share/buildroot/toolchainfile.cmake -DCMAKE_BUILD_TYPE=Release
-cmake --build build/tv-webos --target decode_test
-tools/stage-app.sh 0.0.6 decode_test build/media/test1080p60.h264   # -> build/stage
+cmake --build build/tv-webos --target xboxstream
+tools/stage-app.sh 0.1.0 xboxstream                                 # -> build/stage
 tools/make-ipk.sh build/stage build                                 # -> build/*.ipk
-tools/tv-install.sh build/com.tdgalea.xboxstream_0.0.6_arm.ipk      # needs `ssh tv`
+tools/tv-install.sh build/com.tdgalea.xboxstream_0.1.0_arm.ipk      # needs `ssh tv`
 ```
 
 webOS notes learned the hard way:
 - The app's `main` must be the binary itself: Luna bus permissions are tied to that executable,
   and NDL video won't open without them (a wrapper script leaves the real binary with none).
 - The app needs a window (SDL, Wayland) to count as the foreground app for NDL.
-- `appinfod` unpacks .ipk files with BusyBox `ar`, which rejects GNU `ar` output; `make-ipk.sh`
+- Each app runs as its own sandbox user (`prisoner`, uid from `/var/palm/jail/<id>/etc/passwd`);
+  `$HOME` is the app directory, and files it reads (e.g. `conf/`) must belong to that uid.
+- `appinstalld` unpacks .ipk files with BusyBox `ar`, which rejects GNU `ar` output; `make-ipk.sh`
   writes the archive itself.
 
 ## Credits

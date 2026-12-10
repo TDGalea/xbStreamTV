@@ -13,4 +13,4 @@ ssh tv "cat > '$remote'" < "$ipk"
 # BusyBox timeout needs -t. appinstalld can't unpack GNU-ar packages: see make-ipk.sh.
 ssh -tt tv "timeout -t 120 luna-send -i -f luna://com.webos.appInstallService/dev/install \
   '{\"id\":\"$id\",\"ipkUrl\":\"$remote\",\"subscribe\":true}' 2>&1 \
-  | grep -E '\"(state|errorText|reason)\"' | uniq | sed '/\"installed\"\\|failed/q'; rm -f '$remote'" </dev/null
+  | grep -E '\"(state|errorText|reason)\"' | sed '/\"installed\"\\|failed/q'; rm -f '$remote'" </dev/null

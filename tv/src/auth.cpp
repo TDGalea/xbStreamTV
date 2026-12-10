@@ -1,0 +1,170 @@
+#include "auth.hpp"
+
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <fstream>
+#include <stdexcept>
+#include <thread>
+
+#include "http.hpp"
+#include "log.hpp"
+
+namespace xs {
+namespace {
+
+// Public client ID used by xal-node / Greenlight; fine for now, the app should get its own.
+const char *kClientId = "1f907974-e22b-4810-a9de-d9647380c97e";
+const char *kScope = "xboxlive.signin openid profile offline_access";
+const char *kMsaToken = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+
+const Headers kXblHeaders = {{"x-xbl-contract-version", "1"},
+                             {"Origin", "https://www.xbox.com"},
+                             {"Referer", "https://www.xbox.com/"}};
+
+double now() {
+    using namespace std::chrono;
+    return duration<double>(system_clock::now().time_since_epoch()).count();
+}
+
+[[noreturn]] void fail(const std::string &what, const Response &r) {
+    throw std::runtime_error(what + " failed (" + std::to_string(r.status) + "): " +
+                             (r.error.empty() ? r.body.substr(0, 300) : r.error));
+}
+
+void mkdirs(const std::string &path) {
+    for (size_t i = 1; i < path.size(); i++) {
+        if (path[i] == '/') mkdir(path.substr(0, i).c_str(), 0700);
+    }
+}
+
+}  // namespace
+
+Auth::Auth(std::string token_file) : token_file_(std::move(token_file)) { load(); }
+
+void Auth::load() {
+    std::ifstream f(token_file_);
+    if (!f) return;
+    json j = json::parse(f, nullptr, false);
+    if (j.is_discarded()) return;
+    refresh_token_ = j.value("/msa/refresh_token"_json_pointer, "");
+    if (j.contains("xhome")) {
+        const auto &x = j["xhome"];
+        xhome_ = {x.value("gsToken", ""), x.value("baseUri", ""), x.value("region", ""),
+                  x.value("expires", 0.0)};
+    }
+}
+
+void Auth::save() const {
+    json j = {{"msa", {{"refresh_token", refresh_token_}}}};
+    if (!xhome_.gs_token.empty()) {
+        j["xhome"] = {{"gsToken", xhome_.gs_token}, {"baseUri", xhome_.base_uri},
+                      {"region", xhome_.region}, {"expires", xhome_.expires}};
+    }
+    mkdirs(token_file_);
+    int fd = open(token_file_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) throw std::runtime_error("Can't write " + token_file_);
+    std::string s = j.dump(2);
+    bool ok = write(fd, s.data(), s.size()) == static_cast<ssize_t>(s.size());
+    close(fd);
+    if (!ok) throw std::runtime_error("Short write to " + token_file_);
+}
+
+void Auth::login(const CodeCallback &on_code) {
+    auto r = http::post_form("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
+                             {{"client_id", kClientId}, {"scope", kScope}});
+    if (!r.ok()) fail("Device code request", r);
+    json dc = r.json_body();
+    on_code(dc.value("verification_uri", "https://www.microsoft.com/link"), dc.value("user_code", ""));
+
+    int interval = dc.value("interval", 5);
+    double deadline = now() + dc.value("expires_in", 900);
+    while (now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::seconds(interval));
+        auto t = http::post_form(kMsaToken, {{"grant_type", "urn:ietf:params:oauth:grant-type:device_code"},
+                                             {"client_id", kClientId},
+                                             {"device_code", dc.value("device_code", "")}});
+        json tok = t.json_body();
+        if (t.ok()) {
+            refresh_token_ = tok.value("refresh_token", "");
+            xhome_ = {};
+            save();  // keep the sign-in even if a later Xbox step fails
+            fetch_xhome(tok.value("access_token", ""));
+            save();
+            return;
+        }
+        std::string err = tok.is_object() ? tok.value("error", "") : "";
+        if (err == "slow_down") interval += 5;
+        else if (err != "authorization_pending") fail("Sign-in", t);
+    }
+    throw std::runtime_error("Sign-in timed out");
+}
+
+std::string Auth::refresh_msa() {
+    if (refresh_token_.empty()) throw std::runtime_error("Not signed in");
+    auto r = http::post_form(kMsaToken, {{"client_id", kClientId},
+                                         {"grant_type", "refresh_token"},
+                                         {"refresh_token", refresh_token_},
+                                         {"scope", kScope}});
+    if (!r.ok()) fail("Token refresh (sign in again)", r);
+    json tok = r.json_body();
+    refresh_token_ = tok.value("refresh_token", refresh_token_);
+    save();
+    return tok.value("access_token", "");
+}
+
+void Auth::fetch_xhome(const std::string &msa_access_token) {
+    auto u = http::post_json("https://user.auth.xboxlive.com/user/authenticate",
+                             {{"Properties", {{"AuthMethod", "RPS"},
+                                              {"RpsTicket", "d=" + msa_access_token},
+                                              {"SiteName", "user.auth.xboxlive.com"}}},
+                              {"RelyingParty", "http://auth.xboxlive.com"},
+                              {"TokenType", "JWT"}},
+                             kXblHeaders);
+    if (!u.ok()) fail("Xbox user auth", u);
+
+    auto x = http::post_json("https://xsts.auth.xboxlive.com/xsts/authorize",
+                             {{"Properties", {{"SandboxId", "RETAIL"},
+                                              {"UserTokens", {u.json_body().value("Token", "")}}}},
+                              {"RelyingParty", "http://gssv.xboxlive.com/"},
+                              {"TokenType", "JWT"}},
+                             kXblHeaders);
+    if (!x.ok()) fail("XSTS (gssv)", x);
+
+    auto h = http::post_json("https://xhome.gssv-play-prod.xboxlive.com/v2/login/user",
+                             {{"token", x.json_body().value("Token", "")}, {"offeringId", "xhome"}},
+                             {{"x-gssv-client", "XboxComBrowser"}, {"Cache-Control", "no-store"}});
+    if (!h.ok()) fail("xHome login", h);
+    json xh = h.json_body();
+    for (const auto &region : xh["offeringSettings"]["regions"]) {
+        if (region.value("isDefault", false)) {
+            xhome_ = {xh.value("gsToken", ""), region.value("baseUri", ""), region.value("name", ""),
+                      now() + xh.value("durationInSeconds", 0)};
+        }
+    }
+    if (xhome_.gs_token.empty()) throw std::runtime_error("xHome login: no default region");
+    LOGI("auth", "xHome region %s (%s)", xhome_.region.c_str(), xhome_.base_uri.c_str());
+}
+
+const XhomeToken &Auth::xhome() {
+    if (xhome_.gs_token.empty() || xhome_.expires < now() + 300) {
+        fetch_xhome(refresh_msa());
+        save();
+    }
+    return xhome_;
+}
+
+std::string Auth::transfer_token() {
+    if (refresh_token_.empty()) throw std::runtime_error("Not signed in");
+    auto r = http::post_form("https://login.live.com/oauth20_token.srf",
+                             {{"client_id", kClientId},
+                              {"grant_type", "refresh_token"},
+                              {"refresh_token", refresh_token_},
+                              {"scope", "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN"}});
+    if (!r.ok()) fail("Transfer token", r);
+    return r.json_body().value("access_token", "");
+}
+
+}  // namespace xs

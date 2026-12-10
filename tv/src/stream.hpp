@@ -1,0 +1,86 @@
+// xHome streaming session: REST session lifecycle + WebRTC (libdatachannel) + the console's
+// data-channel handshake. Port of poc/xbox_stream.py; protocol from unknownskl's
+// xbox-xcloud-player / Greenlight.
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <rtc/rtc.hpp>
+
+#include "auth.hpp"
+#include "http.hpp"
+
+namespace xs {
+
+// Receives decoded-ready media. Called from libdatachannel threads.
+class MediaSink {
+public:
+    virtual ~MediaSink() = default;
+    // One H.264 access unit in Annex B format (start codes included).
+    virtual void video_frame(const std::byte *data, size_t size, bool keyframe, uint32_t rtp_ts) = 0;
+    // One Opus packet (48 kHz).
+    virtual void audio_packet(const std::byte *data, size_t size, uint32_t rtp_ts) = 0;
+};
+
+struct Console {
+    std::string name, server_id, type, power_state;
+};
+
+struct StreamStats {
+    std::atomic<uint64_t> video_frames{0}, video_bytes{0}, keyframes{0}, audio_packets{0};
+};
+
+class Stream {
+public:
+    Stream(Auth &auth, MediaSink &sink);
+    ~Stream();
+
+    std::vector<Console> list_consoles();
+
+    // Starts a session on the console and connects. Blocks until media is flowing or throws.
+    void start(const std::string &server_id);
+    // Ends the session (also called by the destructor).
+    void stop();
+
+    bool running() const { return running_ && !ended_; }
+    void request_keyframe();
+    const StreamStats &stats() const { return stats_; }
+
+private:
+    Response api(const std::string &method, const std::string &path, const json &body = nullptr,
+                 const Headers &extra = {});
+    json poll_exchange(const std::string &path, int timeout_s);
+    void wait_provisioned();
+    void setup_peer();
+    void negotiate();
+    void on_message_channel(const std::string &msg);
+    void after_handshake();
+    void send_text(const std::shared_ptr<rtc::DataChannel> &dc, const std::string &s);
+    void background_loop();
+
+    Auth &auth_;
+    MediaSink &sink_;
+    std::string base_, session_path_;
+
+    std::shared_ptr<rtc::PeerConnection> pc_;
+    std::shared_ptr<rtc::Track> audio_, video_;
+    std::shared_ptr<rtc::DataChannel> chat_, control_, input_, message_;
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool gathering_done_ = false;
+    std::atomic<bool> handshake_done_{false};
+    std::atomic<bool> running_{false}, ended_{false};
+    std::thread background_;
+    StreamStats stats_;
+};
+
+}  // namespace xs

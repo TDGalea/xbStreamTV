@@ -28,6 +28,7 @@ PY
 
 # Programs
 cp "$build/$program" "$stage/bin/"
+"$HOME/toolchains/arm-webos-linux-gnueabi_sdk-buildroot/bin/arm-webos-linux-gnueabi-strip" "$stage/bin/$program"
 
 # SS4S video/audio output module for webOS 3.5-4.x (selected explicitly by name)
 cp "$build/ss4s/modules/lib/ss4s-ndl-webos4.so" "$stage/lib/"
@@ -35,6 +36,14 @@ cp "$build/ss4s/modules/lib/ss4s_modules.ini" "$stage/lib/"
 
 # SDL2 with the webOS Wayland driver (TV's system copy is 2.0.4; Moonlight bundles its own too)
 cp -L "$here/third_party/sdl2-webos/lib/libSDL2-2.0.so.0" "$stage/lib/"
+
+# libcurl 8 + OpenSSL 3 for HTTPS (the TV only has LG's libcurl.so.5 and OpenSSL 1.0);
+# libdatachannel links the same shared OpenSSL so there is a single copy in the process.
+sysroot=$HOME/toolchains/arm-webos-linux-gnueabi_sdk-buildroot/arm-webos-linux-gnueabi/sysroot
+for lib in libcurl.so.4 libssl.so.3 libcrypto.so.3; do
+    cp -L "$sysroot/usr/lib/$lib" "$stage/lib/"
+done
+cp -L "$sysroot/lib/libatomic.so.1" "$stage/lib/" 2>/dev/null || cp -L "$sysroot/usr/lib/libatomic.so.1" "$stage/lib/"
 
 for f in "$@"; do
     cp "$f" "$stage/media/"

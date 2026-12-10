@@ -1,0 +1,381 @@
+#include "stream.hpp"
+
+#include <arpa/inet.h>
+
+#include <chrono>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+
+#include "log.hpp"
+
+namespace xs {
+namespace {
+
+using namespace std::chrono_literals;
+
+// What we claim to be (copied from Greenlight; the console uses it to pick stream settings).
+const json kDeviceInfo = {
+    {"appInfo", {{"env", {{"clientAppId", "Microsoft.GamingApp"}, {"clientAppType", "native"},
+                          {"clientAppVersion", "2203.1001.4.0"}, {"clientSdkVersion", "8.5.2"},
+                          {"httpEnvironment", "prod"}, {"sdkInstallId", ""}}}}},
+    {"dev", {{"hw", {{"make", "Microsoft"}, {"model", "Surface Pro"}, {"sdktype", "native"}}},
+             {"os", {{"name", "Windows 11"}, {"ver", "22631.2715"}, {"platform", "desktop"}}},
+             {"displayInfo", {{"dimensions", {{"widthInPixels", 1920}, {"heightInPixels", 1080}}},
+                              {"pixelDensity", {{"dpiX", 1}, {"dpiY", 1}}}}}}}};
+
+const json kSdpConfiguration = {
+    {"chatConfiguration", {{"bytesPerSample", 2}, {"expectedClipDurationMs", 20},
+                           {"format", {{"codec", "opus"}, {"container", "webm"}}},
+                           {"numChannels", 1}, {"sampleFrequencyHz", 24000}}},
+    {"chat", {{"minVersion", 1}, {"maxVersion", 1}}},
+    {"control", {{"minVersion", 1}, {"maxVersion", 3}}},
+    {"input", {{"minVersion", 1}, {"maxVersion", 9}}},
+    {"message", {{"minVersion", 1}, {"maxVersion", 1}}},
+    {"reliableinput", {{"minVersion", 9}, {"maxVersion", 9}}},
+    {"unreliableinput", {{"minVersion", 9}, {"maxVersion", 9}}}};
+
+std::string uuid4() {
+    static std::mt19937_64 rng{std::random_device{}()};
+    uint64_t a = rng(), b = rng();
+    a = (a & 0xffffffffffff0fffULL) | 0x0000000000004000ULL;
+    b = (b & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
+    char s[37];
+    snprintf(s, sizeof(s), "%08x-%04x-%04x-%04x-%012llx", static_cast<unsigned>(a >> 32),
+             static_cast<unsigned>((a >> 16) & 0xffff), static_cast<unsigned>(a & 0xffff),
+             static_cast<unsigned>(b >> 48), static_cast<unsigned long long>(b & 0xffffffffffffULL));
+    return s;
+}
+
+std::string message(const std::string &target, const json &content) {
+    return json{{"type", "Message"}, {"content", content.dump()}, {"id", uuid4()},
+                {"target", target}, {"cv", ""}}.dump();
+}
+
+// Greenlight adds IPv4 host candidates decoded from the console's Teredo (2001::/32) address.
+std::vector<std::string> teredo_candidates(const std::string &cand) {
+    std::vector<std::string> parts;
+    size_t pos = 0, next;
+    while ((next = cand.find(' ', pos)) != std::string::npos) {
+        parts.push_back(cand.substr(pos, next - pos));
+        pos = next + 1;
+    }
+    parts.push_back(cand.substr(pos));
+    if (parts.size() <= 4 || parts[4].rfind("2001:", 0) != 0) return {};
+    in6_addr a6;
+    if (inet_pton(AF_INET6, parts[4].c_str(), &a6) != 1) return {};
+    const uint8_t *b = a6.s6_addr;
+    char ip[INET_ADDRSTRLEN];
+    in_addr a4;
+    uint8_t client[4] = {static_cast<uint8_t>(~b[12]), static_cast<uint8_t>(~b[13]),
+                         static_cast<uint8_t>(~b[14]), static_cast<uint8_t>(~b[15])};
+    memcpy(&a4, client, 4);
+    inet_ntop(AF_INET, &a4, ip, sizeof(ip));
+    unsigned port = (static_cast<unsigned>(b[10]) << 8 | b[11]) ^ 0xffff;
+    return {std::string("candidate:10 1 UDP 1 ") + ip + " 9002 typ host",
+            std::string("candidate:11 1 UDP 1 ") + ip + " " + std::to_string(port) + " typ host"};
+}
+
+bool contains_idr(const std::byte *data, size_t size) {
+    const auto *p = reinterpret_cast<const uint8_t *>(data);
+    for (size_t i = 0; i + 3 < size; i++) {
+        if (p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1) {
+            uint8_t type = p[i + 3] & 0x1f;
+            if (type == 5 || type == 7) return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+Stream::Stream(Auth &auth, MediaSink &sink) : auth_(auth), sink_(sink) {
+    base_ = auth_.xhome().base_uri;
+    while (!base_.empty() && base_.back() == '/') base_.pop_back();
+}
+
+Stream::~Stream() { stop(); }
+
+Response Stream::api(const std::string &method, const std::string &path, const json &body,
+                     const Headers &extra) {
+    Headers h = extra;
+    h["Authorization"] = "Bearer " + auth_.xhome().gs_token;
+    h["Accept"] = "application/json";
+    std::string url = base_ + "/" + (path.front() == '/' ? path.substr(1) : path);
+    Response r = method == "POST" ? http::post_json(url, body, h) : http::request(method, url, h);
+    LOGD("api", "%s %s -> %ld %s", method.c_str(), path.c_str(), r.status, r.body.substr(0, 200).c_str());
+    return r;
+}
+
+json Stream::poll_exchange(const std::string &path, int timeout_s) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
+    while (std::chrono::steady_clock::now() < deadline) {
+        Response r = api("GET", path);
+        if (r.status == 200 && !r.body.empty()) return r.json_body();
+        std::this_thread::sleep_for(500ms);
+    }
+    throw std::runtime_error("No response on " + path);
+}
+
+std::vector<Console> Stream::list_consoles() {
+    Response r = api("GET", "v6/servers/home");
+    if (!r.ok()) throw std::runtime_error("Console list failed: " + std::to_string(r.status));
+    std::vector<Console> out;
+    json body = r.json_body();  // keep alive: range-for wouldn't extend a temporary's lifetime here
+    for (const auto &c : body["results"]) {
+        out.push_back({c.value("deviceName", ""), c.value("serverId", ""), c.value("consoleType", ""),
+                       c.value("powerState", "")});
+    }
+    return out;
+}
+
+void Stream::start(const std::string &server_id) {
+    json body = {{"titleId", ""}, {"systemUpdateGroup", ""}, {"clientSessionId", ""},
+                 {"settings", {{"nanoVersion", "V3;WebrtcTransport.dll"}, {"enableTextToSpeech", false},
+                               {"highContrast", 0}, {"locale", "en-GB"}, {"useIceConnection", false},
+                               {"timezoneOffsetMinutes", 0}, {"sdkType", "web"}, {"osName", "windows"}}},
+                 {"serverId", server_id}, {"fallbackRegionNames", json::array()}};
+    Response r = api("POST", "v5/sessions/home/play", body, {{"X-MS-Device-Info", kDeviceInfo.dump()}});
+    if (!r.ok()) throw std::runtime_error("Session start failed (" + std::to_string(r.status) + "): " + r.body);
+    session_path_ = r.json_body().value("sessionPath", "");
+    running_ = true;
+    LOGI("stream", "Session started: %s", session_path_.c_str());
+
+    wait_provisioned();
+    setup_peer();
+    negotiate();
+    background_ = std::thread([this] { background_loop(); });
+}
+
+void Stream::wait_provisioned() {
+    bool connected = false;
+    std::string last;
+    for (int i = 0; i < 120; i++) {
+        Response r = api("GET", session_path_ + "/state");
+        json j = r.json_body();
+        std::string state = j.is_object() ? j.value("state", "") : "";
+        if (state != last) {
+            LOGI("stream", "Session state: %s", state.c_str());
+            last = state;
+        }
+        if (state == "ReadyToConnect" && !connected) {
+            Response c = api("POST", session_path_ + "/connect", {{"userToken", auth_.transfer_token()}});
+            LOGI("stream", "Sent transfer token -> %ld", c.status);
+            connected = true;
+        } else if (state == "Provisioned") {
+            return;
+        } else if (state == "Failed" || r.status >= 400) {
+            throw std::runtime_error("Session failed: " + r.body);
+        }
+        std::this_thread::sleep_for(1s);
+    }
+    throw std::runtime_error("Session never reached Provisioned");
+}
+
+void Stream::setup_peer() {
+    rtc::Configuration config;
+    config.disableAutoNegotiation = true;  // we create the offer once, after adding everything
+    pc_ = std::make_shared<rtc::PeerConnection>(config);
+
+    pc_->onStateChange([this](rtc::PeerConnection::State s) {
+        LOGI("webrtc", "Peer connection: %d", static_cast<int>(s));
+        if (s == rtc::PeerConnection::State::Failed || s == rtc::PeerConnection::State::Closed) {
+            ended_ = true;
+            cv_.notify_all();
+        }
+    });
+    pc_->onGatheringStateChange([this](rtc::PeerConnection::GatheringState s) {
+        if (s == rtc::PeerConnection::GatheringState::Complete) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            gathering_done_ = true;
+            cv_.notify_all();
+        }
+    });
+
+    // Media first (mids 0 and 1, same order as the browser client), then data channels.
+    rtc::Description::Audio audio("0", rtc::Description::Direction::SendRecv);
+    audio.addOpusCodec(111, "minptime=10;useinbandfec=1;stereo=1");
+    audio_ = pc_->addTrack(audio);
+    auto opus = std::make_shared<rtc::OpusRtpDepacketizer>();
+    audio_->setMediaHandler(opus);
+    audio_->onFrame([this](rtc::binary data, rtc::FrameInfo info) {
+        stats_.audio_packets++;
+        sink_.audio_packet(data.data(), data.size(), info.timestamp);
+    });
+
+    rtc::Description::Video video("1", rtc::Description::Direction::RecvOnly);
+    video.addH264Codec(99, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f");
+    video.addH264Codec(101, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+    video_ = pc_->addTrack(video);
+    // Incoming RTP passes through the chain last-to-first: RTCP session (receiver reports, PLI)
+    // sees raw RTP, then the depacketizer reassembles Annex B access units.
+    video_->setMediaHandler(std::make_shared<rtc::H264RtpDepacketizer>());
+    video_->chainMediaHandler(std::make_shared<rtc::RtcpReceivingSession>());
+    video_->onFrame([this](rtc::binary data, rtc::FrameInfo info) {
+        bool key = contains_idr(data.data(), data.size());
+        if (stats_.video_frames++ == 0) LOGI("stream", "First video frame (%zu bytes, key=%d)", data.size(), key);
+        stats_.video_bytes += data.size();
+        if (key) stats_.keyframes++;
+        sink_.video_frame(data.data(), data.size(), key, info.timestamp);
+    });
+
+    auto make_channel = [this](const char *label, const char *protocol) {
+        rtc::DataChannelInit init;
+        init.protocol = protocol;
+        auto dc = pc_->createDataChannel(label, init);
+        std::string name = label;
+        dc->onMessage([this, name](rtc::message_variant m) {
+            if (name == "message") {
+                if (auto s = std::get_if<std::string>(&m)) on_message_channel(*s);
+                else if (auto b = std::get_if<rtc::binary>(&m))
+                    on_message_channel(std::string(reinterpret_cast<const char *>(b->data()), b->size()));
+            } else if (auto s = std::get_if<std::string>(&m)) {
+                LOGI(name.c_str(), "%s", s->substr(0, 200).c_str());
+            } else if (auto b = std::get_if<rtc::binary>(&m)) {
+                LOGD(name.c_str(), "%zu bytes", b->size());
+            }
+        });
+        return dc;
+    };
+    chat_ = make_channel("chat", "chatV1");
+    control_ = make_channel("control", "controlV1");
+    input_ = make_channel("input", "1.0");
+    message_ = make_channel("message", "messageV1");
+    message_->onOpen([this] {
+        LOGI("stream", "Message channel open, sending handshake");
+        send_text(message_, json{{"type", "Handshake"}, {"version", "messageV1"}, {"id", uuid4()},
+                                 {"cv", "0"}}.dump());
+    });
+}
+
+void Stream::negotiate() {
+    pc_->setLocalDescription(rtc::Description::Type::Offer);
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!cv_.wait_for(lock, 10s, [this] { return gathering_done_; }))
+            LOGW("webrtc", "ICE gathering not complete after 10s, continuing");
+    }
+    auto local = pc_->localDescription();
+    if (!local) throw std::runtime_error("No local description");
+    std::string sdp = std::string(*local);
+    LOGD("webrtc", "Local SDP:\n%s", sdp.c_str());
+
+    api("POST", session_path_ + "/sdp",
+        {{"messageType", "offer"}, {"sdp", sdp}, {"requestId", "1"}, {"configuration", kSdpConfiguration}});
+    json res = poll_exchange(session_path_ + "/sdp", 30);
+    json answer = json::parse(res.value("exchangeResponse", "{}"));
+    if (answer.contains("status") && answer["status"] != "success")
+        throw std::runtime_error("SDP rejected: " + answer.dump());
+    LOGD("webrtc", "Remote SDP:\n%s", answer.value("sdp", "").c_str());
+    pc_->setRemoteDescription(rtc::Description(answer.value("sdp", ""), "answer"));
+
+    // Our candidates, as the browser client sends them.
+    json cands = json::array();
+    std::string ufrag = local->iceUfrag().value_or("");
+    for (const auto &c : local->extractCandidates()) {
+        cands.push_back(json{{"candidate", c.candidate()}, {"sdpMid", "0"}, {"sdpMLineIndex", 0},
+                             {"usernameFragment", ufrag}}.dump());
+    }
+    LOGI("webrtc", "Sending %zu local ICE candidates", cands.size());
+    api("POST", session_path_ + "/ice", {{"candidates", cands}});
+    json ice = poll_exchange(session_path_ + "/ice", 30);
+    json remote = json::parse(ice.value("exchangeResponse", "[]"));
+    LOGI("webrtc", "Got %zu remote ICE candidates", remote.size());
+    for (const auto &c : remote) {
+        std::string cand = c.value("candidate", "");
+        if (cand.empty() || cand == "a=end-of-candidates") continue;
+        if (cand.rfind("a=", 0) == 0) cand = cand.substr(2);
+        std::string mid = c.value("sdpMid", "0");
+        for (const auto &t : teredo_candidates(cand)) pc_->addRemoteCandidate(rtc::Candidate(t, mid));
+        pc_->addRemoteCandidate(rtc::Candidate(cand, mid));
+    }
+}
+
+void Stream::send_text(const std::shared_ptr<rtc::DataChannel> &dc, const std::string &s) {
+    if (dc && dc->isOpen()) dc->send(s);
+    else LOGW("stream", "Channel %s not open, dropped send", dc ? dc->label().c_str() : "?");
+}
+
+void Stream::on_message_channel(const std::string &msg) {
+    json data = json::parse(msg, nullptr, false);
+    if (!data.is_object()) return;
+    std::string type = data.value("type", ""), target = data.value("target", "");
+    LOGI("message", "%s %s", type.c_str(), target.c_str());
+    if (type == "HandshakeAck") {
+        after_handshake();
+    } else if (type == "TransactionStart" && target.find("serverInitiatedDisconnect") != std::string::npos) {
+        send_text(message_, json{{"type", "TransactionComplete"}, {"content", "\"\""},
+                                 {"id", data.value("id", "")}, {"cv", ""}}.dump());
+        ended_ = true;
+        cv_.notify_all();
+    }
+}
+
+void Stream::after_handshake() {
+    LOGI("stream", "Handshake acknowledged; authorising control channel");
+    send_text(control_, json{{"message", "authorizationRequest"},
+                             {"accessKey", "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"}}.dump());
+    for (bool added : {true, false})
+        send_text(control_, json{{"message", "gamepadChanged"}, {"gamepadIndex", 0}, {"wasAdded", added}}.dump());
+
+    // Input channel ClientMetadata: u16 reportType=8, u32 sequence, f64 timestamp ms, u8 maxTouchpoints
+    rtc::binary meta(15);
+    uint16_t report = 8;
+    uint32_t seq = 0;
+    double ts = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    memcpy(meta.data(), &report, 2);  // little-endian on both ARM and x86
+    memcpy(meta.data() + 2, &seq, 4);
+    memcpy(meta.data() + 6, &ts, 8);
+    meta[14] = std::byte{1};
+    if (input_->isOpen()) input_->send(meta);
+
+    send_text(message_, message("/streaming/systemUi/configuration",
+                                {{"version", {0, 2, 0}}, {"systemUis", json::array()}}));
+    send_text(message_, message("/streaming/properties/clientappinstallidchanged", {{"clientAppInstallId", uuid4()}}));
+    send_text(message_, message("/streaming/characteristics/orientationchanged", {{"orientation", 0}}));
+    send_text(message_, message("/streaming/characteristics/touchinputenabledchanged", {{"touchInputEnabled", false}}));
+    send_text(message_, message("/streaming/characteristics/clientdevicecapabilities", json::object()));
+    send_text(message_, message("/streaming/characteristics/dimensionschanged",
+                                {{"horizontal", 1920}, {"vertical", 1080}, {"preferredWidth", 1920},
+                                 {"preferredHeight", 1080}, {"safeAreaLeft", 0}, {"safeAreaTop", 0},
+                                 {"safeAreaRight", 1920}, {"safeAreaBottom", 1080},
+                                 {"supportsCustomResolution", true}}));
+    handshake_done_ = true;
+}
+
+void Stream::request_keyframe() {
+    if (handshake_done_)
+        send_text(control_, json{{"message", "videoKeyframeRequested"}, {"ifrRequested", true}}.dump());
+    if (video_) video_->requestKeyframe();
+}
+
+// Keyframe request every 5 s (as the browser player does) and session keepalive every 30 s.
+void Stream::background_loop() {
+    auto last_keepalive = std::chrono::steady_clock::now();
+    while (running_ && !ended_) {
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait_for(lock, 5s, [this] { return !running_ || ended_.load(); });
+        }
+        if (!running_ || ended_) break;
+        if (handshake_done_) send_text(control_, json{{"message", "videoKeyframeRequested"}, {"ifrRequested", true}}.dump());
+        if (std::chrono::steady_clock::now() - last_keepalive > 30s) {
+            Response r = api("POST", session_path_ + "/keepalive");
+            LOGI("stream", "Keepalive -> %ld", r.status);
+            last_keepalive = std::chrono::steady_clock::now();
+        }
+    }
+}
+
+void Stream::stop() {
+    if (!running_.exchange(false)) return;
+    cv_.notify_all();
+    if (background_.joinable()) background_.join();
+    if (pc_) pc_->close();
+    if (!session_path_.empty()) {
+        Response r = api("DELETE", session_path_);
+        LOGI("stream", "Session deleted -> %ld", r.status);
+    }
+}
+
+}  // namespace xs
