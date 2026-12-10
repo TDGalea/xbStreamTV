@@ -1,0 +1,19 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# Captured frames and logs contain the Xbox account's name/email
+poc/frames/
+poc/logs/
+
+# Tokens (normally kept in ~/.config/tv-xbox, but never commit any here either)
+tokens*.json
+*.tokens.json
+
+# Build output
+build/
+*.ipk
+
+# Downloaded/built dependencies (to be fetched by a setup script)
+third_party/
