@@ -4,11 +4,14 @@
 // Log: /tmp/xboxstream.log. Back/Exit on the remote ends the stream.
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <utility>
 #include <string>
 #include <thread>
 
@@ -49,7 +52,14 @@ void app_setup() {
 class Ss4sSink : public MediaSink {
 public:
     explicit Ss4sSink(SS4S_Player *player) : player_(player) {
-        int target_ms = getenv("XS_AUDIO_TARGET_MS") ? atoi(getenv("XS_AUDIO_TARGET_MS")) : 80;
+        // Target NDL buffer: conf/audio_target_ms (tunable on the TV without a rebuild),
+        // else $XS_AUDIO_TARGET_MS, else the default.
+        int target_ms = 40;
+        if (const char *e = getenv("XS_AUDIO_TARGET_MS")) target_ms = atoi(e);
+        if (FILE *f = fopen("conf/audio_target_ms", "r")) {
+            if (fscanf(f, "%d", &target_ms) != 1) target_ms = 40;
+            fclose(f);
+        }
         audio_target_bytes_ = static_cast<unsigned>(target_ms) * AudioDecoder::kSampleRate / 1000 *
                               AudioDecoder::kChannels * sizeof(int16_t);
         LOGI("audio", "Target NDL audio buffer: %d ms", target_ms);
@@ -114,7 +124,12 @@ public:
             // connects, and NDL's "no delay" mode doesn't drain it (measured: a steady ~210 ms
             // backlog). Skip blocks while more than the target is buffered.
             unsigned int buffered = 0;
-            if (NDL_DirectAudioCheckBufferSize(&buffered) == 0 && buffered > audio_target_bytes_) {
+            if (NDL_DirectAudioCheckBufferSize(&buffered) == 0) {
+                std::lock_guard<std::mutex> lock(level_mutex_);
+                level_min_ = std::min(level_min_, buffered);
+                level_max_ = std::max(level_max_, buffered);
+            }
+            if (buffered > audio_target_bytes_) {
                 audio_dropped_ += samples;
                 return;
             }
@@ -132,6 +147,14 @@ public:
     const AudioDecoder &audio() const { return audio_; }
     uint64_t audio_feed_errors() const { return audio_feed_errors_; }
     uint64_t audio_dropped() const { return audio_dropped_; }
+    // Min/max NDL buffer level (bytes) seen before each feed since the last call; resets.
+    std::pair<unsigned, unsigned> take_buffer_range() {
+        std::lock_guard<std::mutex> lock(level_mutex_);
+        auto r = std::make_pair(level_min_, level_max_);
+        level_min_ = ~0u;
+        level_max_ = 0;
+        return r;
+    }
     // PCM samples fed per second of wall time since audio opened (48000 = real time).
     double audio_feed_rate() const {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - audio_start_).count();
@@ -152,6 +175,8 @@ private:
     bool audio_opened_ = false, audio_failed_ = false;
     std::atomic<uint64_t> audio_feed_errors_{0}, audio_fed_{0}, audio_dropped_{0};
     unsigned audio_target_bytes_ = 0;
+    std::mutex level_mutex_;
+    unsigned level_min_ = ~0u, level_max_ = 0;
     std::chrono::steady_clock::time_point audio_start_{};
 };
 
@@ -251,10 +276,11 @@ int main(int argc, char *argv[]) {
                          (unsigned long long) sink.audio().errors(), (unsigned long long) sink.audio_feed_errors());
                     unsigned int ndl_remain = 0;
                     int ndl_rc = NDL_DirectAudioCheckBufferSize(&ndl_remain);
-                    LOGI("stats", "audio buffer: NDL CheckBufferSize rc=%d remain=%u bytes (%.0f ms of PCM); "
-                                  "feed rate %.1f samples/s; dropped %.0f ms to stay under target",
-                         ndl_rc, ndl_remain, ndl_remain / (48000.0 * 4) * 1000, sink.audio_feed_rate(),
-                         sink.audio_dropped() / 48.0);
+                    auto range = sink.take_buffer_range();
+                    LOGI("stats", "audio buffer now %.0f ms (rc=%d), range %.0f-%.0f ms over last 5 s; "
+                                  "feed rate %.1f samples/s; dropped %.0f ms in total",
+                         ndl_remain / 192.0, ndl_rc, range.first == ~0u ? 0 : range.first / 192.0,
+                         range.second / 192.0, sink.audio_feed_rate(), sink.audio_dropped() / 48.0);
                     if (auto r = stream->recovery_stats())
                         LOGI("stats", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, "
                                       "%llu nacks, %llu keyframe requests",
