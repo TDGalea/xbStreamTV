@@ -101,6 +101,11 @@ int main(int argc, char *argv[]) {
                      "%llu audio packets",
              (unsigned long long) s.video_frames, (unsigned long long) s.keyframes, s.video_bytes / 1e6, dt,
              s.video_frames / dt, s.video_bytes * 8 / dt / 1e6, (unsigned long long) s.audio_packets);
+        if (auto r = stream.recovery_stats())
+            LOGI("main", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, %llu nacks, %llu plis",
+                 (unsigned long long) r->packets, (unsigned long long) r->missing, (unsigned long long) r->recovered,
+                 (unsigned long long) r->rtx, (unsigned long long) r->lost, (unsigned long long) r->nacks,
+                 (unsigned long long) r->plis);
         stream.stop();
     } catch (const std::exception &e) {
         LOGE("main", "%s", e.what());

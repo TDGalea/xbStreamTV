@@ -189,6 +189,13 @@ int main(int argc, char *argv[]) {
                          (unsigned long long) s.video_frames, (unsigned long long) s.keyframes,
                          (unsigned long long) sink.fed(), (unsigned long long) sink.errors(),
                          (unsigned long long) s.audio_packets);
+                    if (auto r = stream->recovery_stats())
+                        LOGI("stats", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, "
+                                      "%llu nacks, %llu keyframe requests",
+                             (unsigned long long) r->packets, (unsigned long long) r->missing,
+                             (unsigned long long) r->recovered, (unsigned long long) r->rtx,
+                             (unsigned long long) r->lost, (unsigned long long) r->nacks,
+                             (unsigned long long) r->plis);
                     last_stats = std::chrono::steady_clock::now();
                 }
             }

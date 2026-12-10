@@ -28,7 +28,7 @@ find_package(LibDataChannel REQUIRED)
 find_package(CURL REQUIRED)
 
 # Shared streaming core: sign-in, xHome REST, WebRTC session and console handshake.
-add_library(xs_core STATIC src/http.cpp src/auth.cpp src/stream.cpp)
+add_library(xs_core STATIC src/http.cpp src/auth.cpp src/stream.cpp src/rtp_recovery.cpp)
 target_include_directories(xs_core PUBLIC src ${TP}/libdatachannel/deps/json/include)
 target_link_libraries(xs_core PUBLIC LibDataChannel::LibDataChannel CURL::libcurl)
 target_compile_options(xs_core PRIVATE -Wall -Wextra)

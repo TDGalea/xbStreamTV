@@ -17,6 +17,7 @@
 
 #include "auth.hpp"
 #include "http.hpp"
+#include "rtp_recovery.hpp"
 
 namespace xs {
 
@@ -53,6 +54,8 @@ public:
     bool running() const { return running_ && !ended_; }
     void request_keyframe();
     const StreamStats &stats() const { return stats_; }
+    // Video packet-loss recovery counters (null until connected).
+    const RecoveryStats *recovery_stats() const { return recovery_ ? &recovery_->stats() : nullptr; }
 
 private:
     Response api(const std::string &method, const std::string &path, const json &body = nullptr,
@@ -77,7 +80,8 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     bool gathering_done_ = false;
-    std::atomic<bool> handshake_done_{false};
+    std::atomic<bool> handshake_done_{false}, keyframe_wanted_{false};
+    std::shared_ptr<RtpRecovery> recovery_;
     std::atomic<bool> running_{false}, ended_{false};
     std::thread background_;
     StreamStats stats_;

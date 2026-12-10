@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "log.hpp"
+#include "rtp_recovery.hpp"
 
 namespace xs {
 namespace {
@@ -206,10 +207,22 @@ void Stream::setup_peer() {
     rtc::Description::Video video("1", rtc::Description::Direction::RecvOnly);
     video.addH264Codec(99, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f");
     video.addH264Codec(101, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+    // Offer RTX (RFC 4588) so the console can resend packets we NACK; it supports nack/pli/fir.
+    video.addRtxCodec(100, 99, 90000);
+    video.addRtxCodec(102, 101, 90000);
     video_ = pc_->addTrack(video);
-    // Incoming RTP passes through the chain last-to-first: RTCP session (receiver reports, PLI)
-    // sees raw RTP, then the depacketizer reassembles Annex B access units.
+    // Incoming RTP passes through the chain last-to-first: the RTCP session (receiver reports)
+    // sees raw RTP, then loss recovery (NACK/RTX, in-order release), then the depacketizer
+    // reassembles Annex B access units.
+    RtpRecovery::Config rc;
+    rc.rtx_to_media = {{100, 99}, {102, 101}};
+    recovery_ = std::make_shared<RtpRecovery>(rc);
+    recovery_->on_loss([this] {
+        keyframe_wanted_ = true;
+        cv_.notify_all();
+    });
     video_->setMediaHandler(std::make_shared<rtc::H264RtpDepacketizer>());
+    video_->chainMediaHandler(recovery_);
     video_->chainMediaHandler(std::make_shared<rtc::RtcpReceivingSession>());
     video_->onFrame([this](rtc::binary data, rtc::FrameInfo info) {
         bool key = contains_idr(data.data(), data.size());
@@ -355,9 +368,13 @@ void Stream::background_loop() {
     while (running_ && !ended_) {
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait_for(lock, 5s, [this] { return !running_ || ended_.load(); });
+            cv_.wait_for(lock, 5s, [this] { return !running_ || ended_.load() || keyframe_wanted_.load(); });
         }
         if (!running_ || ended_) break;
+        if (keyframe_wanted_.exchange(false)) {
+            request_keyframe();  // after unrecoverable loss (PLI already sent by RtpRecovery)
+            continue;
+        }
         if (handshake_done_) send_text(control_, json{{"message", "videoKeyframeRequested"}, {"ifrRequested", true}}.dump());
         if (std::chrono::steady_clock::now() - last_keepalive > 30s) {
             Response r = api("POST", session_path_ + "/keepalive");
