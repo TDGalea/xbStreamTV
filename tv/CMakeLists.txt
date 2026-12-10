@@ -28,12 +28,12 @@ find_package(LibDataChannel REQUIRED)
 find_package(CURL REQUIRED)
 
 # Opus decoder: static build in install-webos for the TV, system libopus-dev on the desktop.
+find_package(PkgConfig REQUIRED)
 if (XS_TARGET_WEBOS)
     set(Opus_DIR ${LDC_PREFIX}/lib/cmake/Opus)
     find_package(Opus REQUIRED)
     set(XS_OPUS Opus::opus)
 else ()
-    find_package(PkgConfig REQUIRED)
     pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
     set(XS_OPUS PkgConfig::OPUS)
 endif ()
@@ -79,6 +79,7 @@ target_link_options(decode_test PRIVATE -Wl,--disable-new-dtags)
 
 # The TV streaming app.
 add_executable(xboxstream src/main_webos.cpp)
-target_link_libraries(xboxstream PRIVATE xs_core ss4s SDL2)
+pkg_check_modules(NDL_DIRECTMEDIA REQUIRED IMPORTED_TARGET NDL_directmedia)
+target_link_libraries(xboxstream PRIVATE xs_core ss4s SDL2 PkgConfig::NDL_DIRECTMEDIA)
 # Static C++ runtime: the TV's libstdc++ is from GCC 6, we build with GCC 16.
 target_link_options(xboxstream PRIVATE -Wl,--disable-new-dtags -static-libstdc++ -static-libgcc)

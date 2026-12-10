@@ -23,6 +23,9 @@
 
 using namespace xs;
 
+// From LG's libNDL_directmedia (webOS 4): bytes remaining in the direct-audio buffer.
+extern "C" int NDL_DirectAudioCheckBufferSize(unsigned int *remain);
+
 namespace {
 
 void app_setup() {
@@ -45,7 +48,12 @@ void app_setup() {
 // Feeds H.264 access units to the hardware decoder. Opens the decoder on the first keyframe.
 class Ss4sSink : public MediaSink {
 public:
-    explicit Ss4sSink(SS4S_Player *player) : player_(player) {}
+    explicit Ss4sSink(SS4S_Player *player) : player_(player) {
+        int target_ms = getenv("XS_AUDIO_TARGET_MS") ? atoi(getenv("XS_AUDIO_TARGET_MS")) : 80;
+        audio_target_bytes_ = static_cast<unsigned>(target_ms) * AudioDecoder::kSampleRate / 1000 *
+                              AudioDecoder::kChannels * sizeof(int16_t);
+        LOGI("audio", "Target NDL audio buffer: %d ms", target_ms);
+    }
 
     void video_frame(const std::byte *data, size_t size, bool keyframe, uint32_t) override {
         if (!opened_) {
@@ -98,11 +106,21 @@ public:
                 return;
             }
             audio_opened_ = true;
+            audio_start_ = std::chrono::steady_clock::now();
         }
         audio_.decode(data, size, rtp_ts, [this](const int16_t *pcm, int samples) {
             size_t bytes = static_cast<size_t>(samples) * AudioDecoder::kChannels * sizeof(int16_t);
+            // Keep NDL's buffer short. The console sends a burst of queued audio when the stream
+            // connects, and NDL's "no delay" mode doesn't drain it (measured: a steady ~210 ms
+            // backlog). Skip blocks while more than the target is buffered.
+            unsigned int buffered = 0;
+            if (NDL_DirectAudioCheckBufferSize(&buffered) == 0 && buffered > audio_target_bytes_) {
+                audio_dropped_ += samples;
+                return;
+            }
             auto rc = SS4S_PlayerAudioFeed(player_, reinterpret_cast<const unsigned char *>(pcm), bytes);
             if (rc != SS4S_AUDIO_FEED_OK && audio_feed_errors_++ < 10) LOGW("audio", "Feed result %d", rc);
+            audio_fed_ += samples;
         });
     }
 
@@ -113,6 +131,12 @@ public:
     }
     const AudioDecoder &audio() const { return audio_; }
     uint64_t audio_feed_errors() const { return audio_feed_errors_; }
+    uint64_t audio_dropped() const { return audio_dropped_; }
+    // PCM samples fed per second of wall time since audio opened (48000 = real time).
+    double audio_feed_rate() const {
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - audio_start_).count();
+        return dt > 0 ? audio_fed_ / dt : 0;
+    }
 
     bool take_keyframe_request() { return need_keyframe_.exchange(false); }
     bool failed() const { return failed_; }
@@ -126,7 +150,9 @@ private:
     std::atomic<uint64_t> fed_{0}, errors_{0};
     AudioDecoder audio_;
     bool audio_opened_ = false, audio_failed_ = false;
-    std::atomic<uint64_t> audio_feed_errors_{0};
+    std::atomic<uint64_t> audio_feed_errors_{0}, audio_fed_{0}, audio_dropped_{0};
+    unsigned audio_target_bytes_ = 0;
+    std::chrono::steady_clock::time_point audio_start_{};
 };
 
 }  // namespace
@@ -214,7 +240,7 @@ int main(int argc, char *argv[]) {
                     LOGE("main", "Decoder failed to open");
                     quit = true;
                 }
-                if (std::chrono::steady_clock::now() - last_stats > std::chrono::seconds(10)) {
+                if (std::chrono::steady_clock::now() - last_stats > std::chrono::seconds(5)) {
                     const auto &s = stream->stats();
                     LOGI("stats", "received %llu frames (%llu key), decoded-fed %llu, feed errors %llu, audio %llu",
                          (unsigned long long) s.video_frames, (unsigned long long) s.keyframes,
@@ -223,6 +249,12 @@ int main(int argc, char *argv[]) {
                     LOGI("stats", "audio: %llu samples decoded, %llu concealed, %llu decode errors, %llu feed errors",
                          (unsigned long long) sink.audio().decoded(), (unsigned long long) sink.audio().concealed(),
                          (unsigned long long) sink.audio().errors(), (unsigned long long) sink.audio_feed_errors());
+                    unsigned int ndl_remain = 0;
+                    int ndl_rc = NDL_DirectAudioCheckBufferSize(&ndl_remain);
+                    LOGI("stats", "audio buffer: NDL CheckBufferSize rc=%d remain=%u bytes (%.0f ms of PCM); "
+                                  "feed rate %.1f samples/s; dropped %.0f ms to stay under target",
+                         ndl_rc, ndl_remain, ndl_remain / (48000.0 * 4) * 1000, sink.audio_feed_rate(),
+                         sink.audio_dropped() / 48.0);
                     if (auto r = stream->recovery_stats())
                         LOGI("stats", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, "
                                       "%llu nacks, %llu keyframe requests",
