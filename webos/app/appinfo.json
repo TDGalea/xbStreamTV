@@ -1,0 +1,13 @@
+{
+    "id": "com.tdgalea.xboxstream",
+    "version": "0.0.1",
+    "vendor": "TDGalea",
+    "type": "native",
+    "main": "bin/decode_test",
+    "title": "Xbox Stream",
+    "icon": "icon.png",
+    "largeIcon": "icon_large.png",
+    "iconColor": "#107c10",
+    "appDescription": "Xbox local streaming client",
+    "supportTouchMode": "none"
+}
