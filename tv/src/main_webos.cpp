@@ -303,7 +303,10 @@ public:
             on_key(classify(e.key));
         }
         if (quit_) return false;
-        if (current() == Screen::Streaming) watch_stream();
+        if (current() == Screen::Streaming) {
+            flush_releases();
+            watch_stream();
+        }
         if (current() == Screen::Home) maybe_refresh();
         draw(current(), t);
         return true;
@@ -423,15 +426,41 @@ private:
             return;
         }
         if (down && k.repeat) return;  // still held
-        uint16_t buttons = down ? (pad_buttons_ | bit) : (pad_buttons_ & ~bit);
+        auto now = std::chrono::steady_clock::now();
+        if (down) {
+            pending_release_ &= ~bit;
+            pressed_at_[__builtin_ctz(bit)] = now;
+            set_pad(pad_buttons_ | bit);
+        } else if (now - pressed_at_[__builtin_ctz(bit)] < kMinHold) {
+            pending_release_ |= bit;  // released too quickly for the console to notice: hold a bit longer
+        } else {
+            set_pad(pad_buttons_ & ~bit);
+        }
+    }
+
+    // Releases buttons whose minimum hold time has passed (called every tick while streaming).
+    void flush_releases() {
+        if (!pending_release_) return;
+        auto now = std::chrono::steady_clock::now();
+        uint16_t buttons = pad_buttons_;
+        for (int b = 0; b < 16; b++)
+            if ((pending_release_ & (1u << b)) && now - pressed_at_[b] >= kMinHold) {
+                buttons &= ~(1u << b);
+                pending_release_ &= ~(1u << b);
+            }
+        set_pad(buttons);
+    }
+
+    void set_pad(uint16_t buttons) {
         if (buttons == pad_buttons_) return;
         pad_buttons_ = buttons;
+        LOGI("input", "gamepad buttons 0x%04x", buttons);
         if (stream_) stream_->send_gamepad(buttons);
     }
 
     void release_pad() {
-        if (pad_buttons_ && stream_) stream_->send_gamepad(0);
-        pad_buttons_ = 0;
+        pending_release_ = 0;
+        set_pad(0);
     }
 
     // Start screen: reload the console list quietly every 10 s.
@@ -749,7 +778,7 @@ private:
             s = std::move(stream_);
         }
         if (!s) return;
-        pad_buttons_ = 0;
+        pad_buttons_ = pending_release_ = 0;
         menu_open_ = false;
         s->stop();
         sink_.close();
@@ -776,7 +805,9 @@ private:
     std::atomic<bool> cancel_{false}, quit_{false}, after_cancel_{false}, rejected_{false};
     bool drew_transparent_ = false;
     std::chrono::steady_clock::time_point last_stats_{}, last_refresh_{};
-    uint16_t pad_buttons_ = 0;
+    static constexpr auto kMinHold = std::chrono::milliseconds(150);
+    uint16_t pad_buttons_ = 0, pending_release_ = 0;
+    std::chrono::steady_clock::time_point pressed_at_[16]{};
     bool menu_open_ = false;
     int menu_focus_ = 0;
 };
