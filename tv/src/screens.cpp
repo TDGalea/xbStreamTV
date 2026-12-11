@@ -1,5 +1,6 @@
 #include "screens.hpp"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace xs::screens {
@@ -243,15 +244,28 @@ void error(Ui &ui, const std::string &title, const std::string &message, const s
     ui.rounded(960 - 48, 360, 96, 96, 48, kRed);
     ui.text("!", 960, 366, 72, kWhite, Weight::Bold, Align::Center);
     ui.text(title, 960, 500, 60, kText, Weight::Regular, Align::Center);
-    // Long messages (raw errors) are cut into lines of ~90 characters at spaces.
+    // Long messages (raw errors) are cut into lines of ~90 characters at spaces; '\n' starts a new
+    // line and a blank line adds a small gap.
     std::string rest = message;
     int y = 600;
-    for (int line = 0; line < 4 && !rest.empty(); line++, y += 48) {
-        size_t cut = rest.size() <= 90 ? rest.size() : rest.rfind(' ', 90);
-        if (cut == std::string::npos || cut == 0) cut = std::min<size_t>(90, rest.size());
+    for (int line = 0; line < 5 && !rest.empty() && y < 900;) {
+        if (rest[0] == '\n') {
+            rest.erase(0, 1);
+            y += 20;
+            continue;
+        }
+        size_t limit = std::min<size_t>({90, rest.size(), rest.find('\n')});
+        size_t cut = limit;
+        if (limit == 90 && rest.size() > 90 && rest[90] != ' ' && rest[90] != '\n') {
+            cut = rest.rfind(' ', 90);
+            if (cut == std::string::npos || cut == 0) cut = 90;
+        }
         ui.text(rest.substr(0, cut), 960, y, 34, kDim, Weight::Light, Align::Center);
         rest.erase(0, cut);
+        if (!rest.empty() && rest[0] == '\n') rest.erase(0, 1);  // the break that ended this line
         while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+        y += 48;
+        line++;
     }
     ui.text(hint, 960, 984, 32, kDim, Weight::Regular, Align::Center);
 }
