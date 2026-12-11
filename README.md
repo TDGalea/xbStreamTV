@@ -89,3 +89,9 @@ While streaming the remote is a second controller:
 Settings (start screen → Settings): maximum bitrate (Auto ≈ 13 Mbit/s, or 20–5 Mbit/s, sent to the
 console as REMB) and the audio buffer (20–100 ms). The console fixes resolution (1080p) and frame
 rate (60): reporting a phone or a 720p display made no difference in testing.
+
+## Licence
+
+MIT — see [LICENSE](LICENSE). Bundled third-party components and their licences are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the texts are in `licenses/` and are installed
+with the app.

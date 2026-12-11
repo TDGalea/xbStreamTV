@@ -17,6 +17,11 @@ rm -rf "$stage"
 mkdir -p "$stage/bin" "$stage/lib" "$stage/media"
 
 cp "$here"/webos/app/* "$stage/"
+# Licences of the app and everything bundled with it.
+mkdir -p "$stage/licenses"
+cp "$here"/licenses/* "$stage/licenses/"
+cp "$here/LICENSE" "$stage/licenses/xbStreamTV-LICENSE.txt"
+cp "$here/THIRD_PARTY_NOTICES.md" "$stage/"
 python3 - "$stage/appinfo.json" "$version" "$program" <<'PY'
 import json, sys
 path, version = sys.argv[1], sys.argv[2]
