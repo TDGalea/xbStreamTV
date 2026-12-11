@@ -94,6 +94,11 @@ int main(int argc, char *argv[]) {
             if (cmd == "login") return 0;
         }
 
+        if (cmd == "transfer") {  // checks the console transfer token can be obtained (prints no token)
+            std::string t = auth.transfer_token();
+            printf("transfer token: %s (%zu chars)\n", t.empty() ? "EMPTY" : "ok", t.size());
+            return t.empty() ? 1 : 0;
+        }
         if (cmd == "profile") {
             // Masked: shows which fields came back without printing personal details.
             auto mask = [](const std::string &v) {

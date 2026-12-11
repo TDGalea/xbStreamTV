@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -19,7 +20,13 @@ namespace xs {
 namespace {
 
 // Public client ID used by xal-node / Greenlight; fine for now, the app should get its own.
-const char *kClientId = "1f907974-e22b-4810-a9de-d9647380c97e";
+const char *kDefaultClientId = "1f907974-e22b-4810-a9de-d9647380c97e";
+
+// $XS_CLIENT_ID overrides the client ID (for testing other app registrations).
+const char *client_id() {
+    static const char *id = getenv("XS_CLIENT_ID") ? getenv("XS_CLIENT_ID") : kDefaultClientId;
+    return id;
+}
 const char *kScope = "xboxlive.signin openid profile offline_access";
 const char *kMsaToken = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
 
@@ -97,7 +104,7 @@ void Auth::save() const {
 
 void Auth::login(const CodeCallback &on_code, const CancelCheck &cancelled) {
     auto r = http::post_form("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
-                             {{"client_id", kClientId}, {"scope", kScope}});
+                             {{"client_id", client_id()}, {"scope", kScope}});
     if (!r.ok()) fail("Device code request", r);
     json dc = r.json_body();
     int expires_in = dc.value("expires_in", 900);
@@ -112,7 +119,7 @@ void Auth::login(const CodeCallback &on_code, const CancelCheck &cancelled) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         auto t = http::post_form(kMsaToken, {{"grant_type", "urn:ietf:params:oauth:grant-type:device_code"},
-                                             {"client_id", kClientId},
+                                             {"client_id", client_id()},
                                              {"device_code", dc.value("device_code", "")}});
         json tok = t.json_body();
         if (t.ok()) {
@@ -139,7 +146,7 @@ void Auth::sign_out() {
 
 std::string Auth::refresh_msa() {
     if (refresh_token_.empty()) throw std::runtime_error("Not signed in");
-    auto r = http::post_form(kMsaToken, {{"client_id", kClientId},
+    auto r = http::post_form(kMsaToken, {{"client_id", client_id()},
                                          {"grant_type", "refresh_token"},
                                          {"refresh_token", refresh_token_},
                                          {"scope", kScope}});
@@ -252,7 +259,7 @@ const XhomeToken &Auth::xhome() {
 std::string Auth::transfer_token() {
     if (refresh_token_.empty()) throw std::runtime_error("Not signed in");
     auto r = http::post_form("https://login.live.com/oauth20_token.srf",
-                             {{"client_id", kClientId},
+                             {{"client_id", client_id()},
                               {"grant_type", "refresh_token"},
                               {"refresh_token", refresh_token_},
                               {"scope", "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN"}});
