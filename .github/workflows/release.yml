@@ -1,0 +1,66 @@
+# Build the webOS .ipk. On a version tag (v1.2.3) attach it to a GitHub release (created as a
+# draft, so its notes can be written before publishing); on manual runs keep it as an artifact.
+name: Build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TOOLCHAIN_URL: https://github.com/openlgtv/buildroot-nc4/releases/download/2026.11-webos/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz
+  TOOLCHAIN_SHA256: 6037927d651a0ee7721337af5ee23f015cde5cfac298cd457db9d5f3df6c56f6
+  WEBOS_TOOLCHAIN: ${{ github.workspace }}/../toolchain/arm-webos-linux-gnueabi_sdk-buildroot
+
+jobs:
+  ipk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        run: |
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then v=${GITHUB_REF#refs/tags/v}; else v=0.0.0-dev; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake
+
+      - name: webOS toolchain (openlgtv/buildroot-nc4)
+        run: |
+          mkdir -p ../toolchain && cd ../toolchain
+          curl -sSLf -o sdk.tar.gz "$TOOLCHAIN_URL"
+          echo "$TOOLCHAIN_SHA256  sdk.tar.gz" | sha256sum -c -
+          tar xzf sdk.tar.gz && rm sdk.tar.gz
+          arm-webos-linux-gnueabi_sdk-buildroot/relocate-sdk.sh
+
+      - name: Dependencies
+        run: |
+          tools/fetch-deps.sh
+          tools/build-deps.sh webos
+
+      - name: Build
+        run: |
+          cmake -S tv -B build/tv-webos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$WEBOS_TOOLCHAIN/share/buildroot/toolchainfile.cmake"
+          cmake --build build/tv-webos --target xbstreamtv
+          tools/stage-app.sh "${{ steps.version.outputs.version }}" xbstreamtv
+          tools/make-ipk.sh build/stage build
+          ls -l build/*.ipk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipk
+          path: build/*.ipk
+
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/*.ipk --draft --title "xbStreamTV $GITHUB_REF_NAME" \
+            --notes "See the README for installation. Release notes to follow."
