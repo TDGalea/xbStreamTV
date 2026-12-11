@@ -1,10 +1,10 @@
-# webos-xbox-stream
+# xbStreamTV
 
 An Xbox local (home) streaming client for LG webOS TVs, in the spirit of
 [Greenlight](https://github.com/unknownskl/greenlight) and
 [Moonlight for webOS](https://github.com/mariotaku/moonlight-tv).
 
-Target: rooted webOS TVs (developed against webOS 4.10 "Lite", ARMv7). The client is
+Target: rooted / devmode webOS TVs (developed against webOS 4.10 "Lite", ARMv7). The client is
 video/audio only plus TV-remote-as-gamepad; controllers paired directly to the Xbox keep
 working during a stream.
 
