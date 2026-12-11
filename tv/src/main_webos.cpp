@@ -2,6 +2,7 @@
 // Launched by webOS as bin/xboxstream (appinfo "main") with launch-parameter JSON in argv[1].
 // Tokens: $HOME/conf/tokens.json ($HOME is the app's directory, as Moonlight uses).
 // Log: /tmp/xboxstream.log. Screens: sign-in (if needed) -> connecting -> stream; errors offer a retry.
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -26,12 +27,23 @@
 #include "http.hpp"
 #include "log.hpp"
 #include "ss4s.h"
+#include "ss4s/module.h"
 #include "stream.hpp"
 
 using namespace xs;
 
-// From LG's libNDL_directmedia (webOS 4): bytes remaining in the direct-audio buffer.
-extern "C" int NDL_DirectAudioCheckBufferSize(unsigned int *remain);
+// LG's NDL_DirectAudioCheckBufferSize (bytes still queued for playback), looked up at runtime
+// so the app still starts where it doesn't exist. Returns -1 when unavailable.
+int ndl_audio_buffered(unsigned int *remain) {
+    using Fn = int (*)(unsigned int *);
+    static Fn fn = [] {
+        void *lib = dlopen("libNDL_directmedia.so.1", RTLD_NOW | RTLD_GLOBAL);
+        Fn f = lib ? reinterpret_cast<Fn>(dlsym(lib, "NDL_DirectAudioCheckBufferSize")) : nullptr;
+        LOGI("audio", "NDL audio buffer level %s", f ? "available" : "unavailable: no audio trimming");
+        return f;
+    }();
+    return fn ? fn(remain) : -1;
+}
 
 namespace {
 
@@ -123,7 +135,7 @@ public:
             // connects, and NDL's "no delay" mode doesn't drain it (measured: a steady ~210 ms
             // backlog). Skip blocks while more than the target is buffered.
             unsigned int buffered = 0;
-            if (NDL_DirectAudioCheckBufferSize(&buffered) == 0) {
+            if (ndl_audio_buffered(&buffered) == 0) {
                 std::lock_guard<std::mutex> lock(level_mutex_);
                 level_min_ = std::min(level_min_, buffered);
                 level_max_ = std::max(level_max_, buffered);
@@ -189,6 +201,38 @@ private:
 
 namespace {
 
+// webOS major version from /var/run/nyx/os_info.json ("webos_release": "4.10.2"); 0 if unknown.
+int webos_major() {
+    FILE *f = fopen("/var/run/nyx/os_info.json", "r");
+    if (!f) return 0;
+    std::string text;
+    char buf[2048];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+    fclose(f);
+    json j = json::parse(text, nullptr, false);
+    std::string rel = j.is_object() ? j.value("webos_release", "") : "";
+    LOGI("main", "webOS release %s (%s)", rel.c_str(), j.is_object() ? j.value("webos_name", "").c_str() : "?");
+    return atoi(rel.c_str());
+}
+
+// SS4S output module for this TV: NDL for webOS 5+ or for 3.5-4.x, falling back to the other if
+// the preferred one can't load. $XS_SS4S_MODULE overrides.
+std::string pick_output_module() {
+    if (const char *m = getenv("XS_SS4S_MODULE")) return m;
+    int major = webos_major();
+    std::vector<std::string> order = major >= 5 ? std::vector<std::string>{"ndl-webos5", "ndl-webos4"}
+                                                : std::vector<std::string>{"ndl-webos4", "ndl-webos5"};
+    for (const auto &m : order) {
+        auto ok = SS4S_ModuleCheck(m.c_str(), SS4S_MODULE_CHECK_ALL);
+        bool usable = (ok & SS4S_MODULE_CHECK_AUDIO) && (ok & SS4S_MODULE_CHECK_VIDEO);
+        LOGI("main", "Output module %s: %s", m.c_str(), usable ? "ok" : "unavailable");
+        if (usable) return m;
+    }
+    LOGW("main", "No output module passed its check; trying %s anyway", order[0].c_str());
+    return order[0];
+}
+
 void log_stats(Stream &stream, Ss4sSink &sink) {
     const auto &s = stream.stats();
     LOGI("stats", "received %llu frames (%llu key), decoded-fed %llu, feed errors %llu, audio %llu",
@@ -198,7 +242,7 @@ void log_stats(Stream &stream, Ss4sSink &sink) {
          (unsigned long long) sink.audio().decoded(), (unsigned long long) sink.audio().concealed(),
          (unsigned long long) sink.audio().errors(), (unsigned long long) sink.audio_feed_errors());
     unsigned int ndl_remain = 0;
-    int ndl_rc = NDL_DirectAudioCheckBufferSize(&ndl_remain);
+    int ndl_rc = ndl_audio_buffered(&ndl_remain);
     auto range = sink.take_buffer_range();
     LOGI("stats", "audio buffer now %.0f ms (rc=%d), range %.0f-%.0f ms over last 5 s; "
                   "feed rate %.1f samples/s; dropped %.0f ms in total",
@@ -899,8 +943,8 @@ int main(int argc, char *argv[]) {
     SDL_SetHint(SDL_HINT_WEBOS_ACCESS_POLICY_KEYS_EXIT, "true");
 
     SS4S_Config config = {};
-    config.audioDriver = "ndl-webos4";
-    config.videoDriver = "ndl-webos4";
+    std::string module = pick_output_module();
+    config.audioDriver = config.videoDriver = module.c_str();
     if (SS4S_Init(argc, argv, &config) != 0) {
         LOGE("main", "SS4S_Init failed");
         return 1;
@@ -910,6 +954,8 @@ int main(int argc, char *argv[]) {
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     SDL_RenderSetLogicalSize(ren, 1920, 1080);
     SS4S_PostInit(argc, argv);
+    LOGI("main", "webOS output modules: video %s, audio %s", SS4S_GetVideoModuleName() ? SS4S_GetVideoModuleName() : "none",
+         SS4S_GetAudioModuleName() ? SS4S_GetAudioModuleName() : "none");
 
     SS4S_Player *player = SS4S_PlayerOpen();
     int ret = 0;

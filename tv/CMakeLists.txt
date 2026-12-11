@@ -95,7 +95,8 @@ target_link_options(decode_test PRIVATE -Wl,--disable-new-dtags)
 
 # The TV streaming app.
 add_executable(xboxstream src/main_webos.cpp)
-pkg_check_modules(NDL_DIRECTMEDIA REQUIRED IMPORTED_TARGET NDL_directmedia)
-target_link_libraries(xboxstream PRIVATE xs_core xs_ui ss4s SDL2 PkgConfig::NDL_DIRECTMEDIA)
+target_link_libraries(xboxstream PRIVATE xs_core xs_ui ss4s SDL2 ${CMAKE_DL_LIBS})
+# The output modules are loaded at runtime (by webOS version); build the ones we ship.
+add_dependencies(xboxstream ss4s-module-ndl-webos4 ss4s-module-ndl-webos5)
 # Static C++ runtime: the TV's libstdc++ is from GCC 6, we build with GCC 16.
 target_link_options(xboxstream PRIVATE -Wl,--disable-new-dtags -static-libstdc++ -static-libgcc)
