@@ -168,7 +168,7 @@ static std::string describe_failure(const json &j, const std::string &raw) {
     }
     LOGW("stream", "Session failed: %s", raw.c_str());
     if (message.find("WaitingForServerToRegister") != std::string::npos)
-        return "Your Xbox is still starting up. Give it a minute and try again.\n\n(" + code + ")";
+        return "Your Xbox isn\xE2\x80\x99t ready to stream. If it\xE2\x80\x99s off, turn it on; if it\xE2\x80\x99s just started, give it a minute. Then try again.\n\n(" + code + ")";
     std::string text = "The console refused the stream. It may already be streaming to another device, "
                        "or Remote features may be turned off in its settings.";
     if (!code.empty() || !message.empty())
