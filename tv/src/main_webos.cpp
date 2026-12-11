@@ -812,12 +812,12 @@ private:
     void watch_stream() {
         if (!stream_->running()) {
             auto why = stream_->end_reason();
+            std::string detail = disconnect_detail(stream_->end_detail());  // before stop_stream() frees it
             LOGI("main", "Stream ended (%d)", static_cast<int>(why));
             stop_stream();
             std::string text = why == Stream::EndReason::ConsoleDisconnected
                                    ? "Your Xbox ended the stream."
                                    : "The connection to your Xbox was lost.";
-            std::string detail = disconnect_detail(stream_->end_detail());
             if (!detail.empty()) text += "\n\nReason given: " + detail;
             show_error("The stream ended", text);
             set_error_hint("OK  Reconnect          BACK  Back");
