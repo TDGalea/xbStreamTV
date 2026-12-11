@@ -111,6 +111,7 @@ Response Stream::api(const std::string &method, const std::string &path, const j
 json Stream::poll_exchange(const std::string &path, int timeout_s) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
     while (std::chrono::steady_clock::now() < deadline) {
+        check_cancel();
         Response r = api("GET", path);
         if (r.status == 200 && !r.body.empty()) return r.json_body();
         std::this_thread::sleep_for(500ms);
@@ -143,8 +144,10 @@ void Stream::start(const std::string &server_id) {
     LOGI("stream", "Session started: %s", session_path_.c_str());
 
     wait_provisioned();
+    check_cancel();
     setup_peer();
     negotiate();
+    check_cancel();
     background_ = std::thread([this] { background_loop(); });
 }
 
@@ -152,6 +155,7 @@ void Stream::wait_provisioned() {
     bool connected = false;
     std::string last;
     for (int i = 0; i < 120; i++) {
+        check_cancel();
         Response r = api("GET", session_path_ + "/state");
         json j = r.json_body();
         std::string state = j.is_object() ? j.value("state", "") : "";
@@ -180,10 +184,8 @@ void Stream::setup_peer() {
 
     pc_->onStateChange([this](rtc::PeerConnection::State s) {
         LOGI("webrtc", "Peer connection: %d", static_cast<int>(s));
-        if (s == rtc::PeerConnection::State::Failed || s == rtc::PeerConnection::State::Closed) {
-            ended_ = true;
-            cv_.notify_all();
-        }
+        if (s == rtc::PeerConnection::State::Failed || s == rtc::PeerConnection::State::Closed)
+            end(EndReason::ConnectionLost);
     });
     pc_->onGatheringStateChange([this](rtc::PeerConnection::GatheringState s) {
         if (s == rtc::PeerConnection::GatheringState::Complete) {
@@ -319,8 +321,7 @@ void Stream::on_message_channel(const std::string &msg) {
     } else if (type == "TransactionStart" && target.find("serverInitiatedDisconnect") != std::string::npos) {
         send_text(message_, json{{"type", "TransactionComplete"}, {"content", "\"\""},
                                  {"id", data.value("id", "")}, {"cv", ""}}.dump());
-        ended_ = true;
-        cv_.notify_all();
+        end(EndReason::ConsoleDisconnected);
     }
 }
 
@@ -382,6 +383,13 @@ void Stream::background_loop() {
             last_keepalive = std::chrono::steady_clock::now();
         }
     }
+}
+
+void Stream::end(EndReason why) {
+    EndReason none = EndReason::None;
+    end_reason_.compare_exchange_strong(none, why);  // first reason wins
+    ended_ = true;
+    cv_.notify_all();
 }
 
 void Stream::stop() {

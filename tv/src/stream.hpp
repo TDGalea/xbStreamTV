@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,6 +52,15 @@ public:
     // Ends the session (also called by the destructor).
     void stop();
 
+    // Abandons start() from another thread: its waits throw Cancelled soon after.
+    struct Cancelled : std::runtime_error {
+        Cancelled() : std::runtime_error("Connection cancelled") {}
+    };
+    void cancel() { cancelled_ = true; }
+
+    enum class EndReason { None, ConsoleDisconnected, ConnectionLost };
+    EndReason end_reason() const { return end_reason_; }
+
     bool running() const { return running_ && !ended_; }
     void request_keyframe();
     const StreamStats &stats() const { return stats_; }
@@ -82,7 +92,12 @@ private:
     bool gathering_done_ = false;
     std::atomic<bool> handshake_done_{false}, keyframe_wanted_{false};
     std::shared_ptr<RtpRecovery> recovery_;
-    std::atomic<bool> running_{false}, ended_{false};
+    std::atomic<bool> running_{false}, ended_{false}, cancelled_{false};
+    std::atomic<EndReason> end_reason_{EndReason::None};
+    void end(EndReason why);
+    void check_cancel() const {
+        if (cancelled_) throw Cancelled();
+    }
     std::thread background_;
     StreamStats stats_;
 };

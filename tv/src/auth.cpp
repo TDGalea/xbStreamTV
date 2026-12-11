@@ -4,7 +4,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <thread>
@@ -72,17 +74,22 @@ void Auth::save() const {
     if (!ok) throw std::runtime_error("Short write to " + token_file_);
 }
 
-void Auth::login(const CodeCallback &on_code) {
+void Auth::login(const CodeCallback &on_code, const CancelCheck &cancelled) {
     auto r = http::post_form("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
                              {{"client_id", kClientId}, {"scope", kScope}});
     if (!r.ok()) fail("Device code request", r);
     json dc = r.json_body();
-    on_code(dc.value("verification_uri", "https://www.microsoft.com/link"), dc.value("user_code", ""));
+    int expires_in = dc.value("expires_in", 900);
+    on_code(dc.value("verification_uri", "https://www.microsoft.com/link"), dc.value("user_code", ""), expires_in);
 
     int interval = dc.value("interval", 5);
-    double deadline = now() + dc.value("expires_in", 900);
+    double deadline = now() + expires_in;
     while (now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::seconds(interval));
+        // Sleep in short steps so a cancel is noticed quickly.
+        for (int i = 0; i < interval * 5; i++) {
+            if (cancelled && cancelled()) throw Cancelled();
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
         auto t = http::post_form(kMsaToken, {{"grant_type", "urn:ietf:params:oauth:grant-type:device_code"},
                                              {"client_id", kClientId},
                                              {"device_code", dc.value("device_code", "")}});
@@ -99,7 +106,14 @@ void Auth::login(const CodeCallback &on_code) {
         if (err == "slow_down") interval += 5;
         else if (err != "authorization_pending") fail("Sign-in", t);
     }
-    throw std::runtime_error("Sign-in timed out");
+    throw Expired();
+}
+
+void Auth::sign_out() {
+    refresh_token_.clear();
+    xhome_ = {};
+    if (unlink(token_file_.c_str()) != 0 && errno != ENOENT)
+        LOGW("auth", "Could not delete %s: %s", token_file_.c_str(), strerror(errno));
 }
 
 std::string Auth::refresh_msa() {

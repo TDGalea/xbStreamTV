@@ -23,6 +23,12 @@ AudioDecoder::~AudioDecoder() {
     if (dec_) opus_decoder_destroy(dec_);
 }
 
+void AudioDecoder::reset() {
+    opus_decoder_ctl(dec_, OPUS_RESET_STATE);
+    have_ts_ = false;
+    decoded_ = concealed_ = errors_ = 0;
+}
+
 void AudioDecoder::decode(const std::byte *data, size_t size, uint32_t rtp_ts, const Output &out) {
     const auto *bytes = reinterpret_cast<const unsigned char *>(data);
     int frame = opus_packet_get_nb_samples(bytes, static_cast<opus_int32>(size), kSampleRate);

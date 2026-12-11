@@ -25,6 +25,9 @@ public:
     using Output = std::function<void(const int16_t *pcm, int samples_per_channel)>;
     void decode(const std::byte *data, size_t size, uint32_t rtp_ts, const Output &out);
 
+    // Forget stream state (timestamps, decoder history) before a new stream.
+    void reset();
+
     uint64_t decoded() const { return decoded_; }
     uint64_t concealed() const { return concealed_; }
     uint64_t errors() const { return errors_; }

@@ -44,9 +44,24 @@ target_include_directories(xs_core PUBLIC src ${TP}/libdatachannel/deps/json/inc
 target_link_libraries(xs_core PUBLIC LibDataChannel::LibDataChannel CURL::libcurl ${XS_OPUS})
 target_compile_options(xs_core PRIVATE -Wall -Wextra)
 
+# On-screen UI: text via stb_truetype, QR codes via Nayuki's qrcodegen, drawn with SDL2.
+function(xs_add_ui sdl_target)
+    add_library(xs_ui STATIC src/ui.cpp src/screens.cpp ${TP}/qrcodegen/c/qrcodegen.c)
+    target_include_directories(xs_ui PUBLIC src)
+    target_include_directories(xs_ui SYSTEM PRIVATE ${TP}/stb ${TP}/qrcodegen/c)
+    target_link_libraries(xs_ui PUBLIC ${sdl_target})
+    set_source_files_properties(src/ui.cpp src/screens.cpp PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
+endfunction()
+
 if (NOT XS_TARGET_WEBOS)
     add_executable(xboxstream src/main_host.cpp)
     target_link_libraries(xboxstream PRIVATE xs_core)
+
+    # Renders the screens to BMP files with SDL's software renderer.
+    find_package(SDL2 REQUIRED)
+    xs_add_ui(SDL2::SDL2)
+    add_executable(ui_preview src/ui_preview.cpp)
+    target_link_libraries(ui_preview PRIVATE xs_ui)
     return()
 endif ()
 
@@ -64,6 +79,7 @@ add_library(SDL2 SHARED IMPORTED)
 set_target_properties(SDL2 PROPERTIES
         IMPORTED_LOCATION ${SDL2_WEBOS_DIR}/lib/libSDL2-2.0.so.0
         INTERFACE_INCLUDE_DIRECTORIES ${SDL2_WEBOS_DIR}/include)
+xs_add_ui(SDL2)
 
 # The app runs bin/<program> directly, so find bundled libs (SDL2, curl, SS4S modules) in ../lib.
 # DT_RPATH (not RUNPATH) so it also applies to dlopen()ed SS4S modules' dependencies.
@@ -80,6 +96,6 @@ target_link_options(decode_test PRIVATE -Wl,--disable-new-dtags)
 # The TV streaming app.
 add_executable(xboxstream src/main_webos.cpp)
 pkg_check_modules(NDL_DIRECTMEDIA REQUIRED IMPORTED_TARGET NDL_directmedia)
-target_link_libraries(xboxstream PRIVATE xs_core ss4s SDL2 PkgConfig::NDL_DIRECTMEDIA)
+target_link_libraries(xboxstream PRIVATE xs_core xs_ui ss4s SDL2 PkgConfig::NDL_DIRECTMEDIA)
 # Static C++ runtime: the TV's libstdc++ is from GCC 6, we build with GCC 16.
 target_link_options(xboxstream PRIVATE -Wl,--disable-new-dtags -static-libstdc++ -static-libgcc)

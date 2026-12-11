@@ -88,7 +88,7 @@ int main(int argc, char *argv[]) {
     try {
         Auth auth(token_path());
         if (cmd == "login" || !auth.has_refresh_token()) {
-            auth.login([](const std::string &uri, const std::string &code) {
+            auth.login([](const std::string &uri, const std::string &code, int) {
                 LOGI("auth", ">>> Go to %s and enter code: %s", uri.c_str(), code.c_str());
             });
             if (cmd == "login") return 0;

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <functional>
+#include <stdexcept>
 #include <string>
 
 namespace xs {
@@ -19,15 +20,26 @@ struct XhomeToken {
 
 class Auth {
 public:
-    // Called with (verification_uri, user_code) when the user needs to sign in.
-    using CodeCallback = std::function<void(const std::string &uri, const std::string &code)>;
+    // Called with (verification_uri, user_code, seconds until the code expires) when the user needs to sign in.
+    using CodeCallback = std::function<void(const std::string &uri, const std::string &code, int expires_in)>;
+    // Polled while waiting; return true to abandon sign-in (login() then throws Cancelled).
+    using CancelCheck = std::function<bool()>;
+    struct Cancelled : std::runtime_error {
+        Cancelled() : std::runtime_error("Sign-in cancelled") {}
+    };
+    struct Expired : std::runtime_error {
+        Expired() : std::runtime_error("Sign-in code expired") {}
+    };
 
     explicit Auth(std::string token_file);
 
     bool has_refresh_token() const { return !refresh_token_.empty(); }
 
-    // Interactive sign-in; blocks until the user enters the code (or it expires). Throws on failure.
-    void login(const CodeCallback &on_code);
+    // Interactive sign-in; blocks until the user enters the code. Throws Expired, Cancelled or on failure.
+    void login(const CodeCallback &on_code, const CancelCheck &cancelled = {});
+
+    // Forget the account: deletes the token file.
+    void sign_out();
 
     // Returns a valid xHome token, refreshing via the saved refresh token if needed. Throws on failure.
     const XhomeToken &xhome();

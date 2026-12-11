@@ -24,6 +24,15 @@ if [[ ! -d opus ]]; then
     git clone -q --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git
 fi
 
+# On-screen UI: stb_truetype (text with the TV's own fonts) and Nayuki's QR code generator
+if [[ ! -d stb ]]; then
+    git clone -q https://github.com/nothings/stb.git
+    git -C stb checkout -q 21866938dc8288aec83f31bb02e655a0d3847cd7
+fi
+if [[ ! -d qrcodegen ]]; then
+    git clone -q --depth 1 --branch v1.8.0 https://github.com/nayuki/QR-Code-generator.git qrcodegen
+fi
+
 # SDL2 with the webOS Wayland driver (the SDK's SDL2 has only the dummy video driver)
 if [[ ! -d sdl2-webos ]]; then
     mkdir sdl2-webos

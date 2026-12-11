@@ -1,7 +1,7 @@
 // webOS (TV) app: fullscreen SDL window, Xbox stream decoded by the TV's hardware via SS4S/NDL.
 // Launched by webOS as bin/xboxstream (appinfo "main") with launch-parameter JSON in argv[1].
 // Tokens: $HOME/conf/tokens.json ($HOME is the app's directory, as Moonlight uses).
-// Log: /tmp/xboxstream.log. Back/Exit on the remote ends the stream.
+// Log: /tmp/xboxstream.log. Screens: sign-in (if needed) -> connecting -> stream; errors offer a retry.
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <string>
@@ -19,6 +20,8 @@
 
 #include "audio_decoder.hpp"
 #include "auth.hpp"
+#include "screens.hpp"
+#include "ui.hpp"
 #include "http.hpp"
 #include "log.hpp"
 #include "ss4s.h"
@@ -139,10 +142,16 @@ public:
         });
     }
 
+    // After the stream has stopped (no more callbacks): close the decoders and reset for a reconnect.
     void close() {
         if (opened_) SS4S_PlayerVideoClose(player_);
         if (audio_opened_) SS4S_PlayerAudioClose(player_);
-        opened_ = audio_opened_ = false;
+        opened_ = audio_opened_ = audio_failed_ = false;
+        failed_ = need_keyframe_ = false;
+        fed_ = errors_ = 0;
+        audio_.reset();
+        audio_feed_errors_ = audio_fed_ = audio_dropped_ = 0;
+        take_buffer_range();
     }
     const AudioDecoder &audio() const { return audio_; }
     uint64_t audio_feed_errors() const { return audio_feed_errors_; }
@@ -182,6 +191,295 @@ private:
 
 }  // namespace
 
+namespace {
+
+void log_stats(Stream &stream, Ss4sSink &sink) {
+    const auto &s = stream.stats();
+    LOGI("stats", "received %llu frames (%llu key), decoded-fed %llu, feed errors %llu, audio %llu",
+         (unsigned long long) s.video_frames, (unsigned long long) s.keyframes, (unsigned long long) sink.fed(),
+         (unsigned long long) sink.errors(), (unsigned long long) s.audio_packets);
+    LOGI("stats", "audio: %llu samples decoded, %llu concealed, %llu decode errors, %llu feed errors",
+         (unsigned long long) sink.audio().decoded(), (unsigned long long) sink.audio().concealed(),
+         (unsigned long long) sink.audio().errors(), (unsigned long long) sink.audio_feed_errors());
+    unsigned int ndl_remain = 0;
+    int ndl_rc = NDL_DirectAudioCheckBufferSize(&ndl_remain);
+    auto range = sink.take_buffer_range();
+    LOGI("stats", "audio buffer now %.0f ms (rc=%d), range %.0f-%.0f ms over last 5 s; "
+                  "feed rate %.1f samples/s; dropped %.0f ms in total",
+         ndl_remain / 192.0, ndl_rc, range.first == ~0u ? 0 : range.first / 192.0, range.second / 192.0,
+         sink.audio_feed_rate(), sink.audio_dropped() / 48.0);
+    if (auto r = stream.recovery_stats())
+        LOGI("stats", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, %llu nacks, "
+                      "%llu keyframe requests",
+             (unsigned long long) r->packets, (unsigned long long) r->missing, (unsigned long long) r->recovered,
+             (unsigned long long) r->rtx, (unsigned long long) r->lost, (unsigned long long) r->nacks,
+             (unsigned long long) r->plis);
+}
+
+enum class Key { None, Ok, Back, Exit, Other };
+
+Key classify(const SDL_KeyboardEvent &k) {
+    switch (k.keysym.scancode) {
+        case SDL_SCANCODE_RETURN:
+        case SDL_SCANCODE_KP_ENTER:
+        case SDL_SCANCODE_SELECT:
+            return Key::Ok;
+        case SDL_SCANCODE_WEBOS_BACK:  // the remote's Back (SDL-webOS custom scancode)
+        case SDL_SCANCODE_AC_BACK:
+        case SDL_SCANCODE_ESCAPE:
+            return Key::Back;
+        case SDL_SCANCODE_WEBOS_EXIT:
+            return Key::Exit;
+        default:
+            break;
+    }
+    if (k.keysym.sym == SDLK_ESCAPE) return Key::Back;
+    return Key::Other;
+}
+
+// Screens and the worker thread that does the slow parts (sign-in, finding the console, starting
+// the session). The main thread owns SDL: it draws the current screen and handles the remote.
+class App {
+public:
+    App(Auth &auth, Ss4sSink &sink, ui::Ui &ui) : auth_(auth), sink_(sink), ui_(ui) {}
+    ~App() { finish_worker(); }
+
+    enum class Screen { SignIn, Connecting, Streaming, Error };
+
+    void start() {
+        finish_worker();
+        stop_stream();  // a failed attempt may have left a session open
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            cancel_ = false;
+            screen_ = auth_.has_refresh_token() ? Screen::Connecting : Screen::SignIn;
+            signin_ = {};
+            busy_title_ = "Connecting to your Xbox";
+            busy_detail_ = "";
+        }
+        worker_ = std::thread([this] { flow(); });
+    }
+
+    // One pass of the main loop: input, stream housekeeping, drawing. False when the app should exit.
+    bool tick(double t) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) return false;
+            if (e.type != SDL_KEYDOWN || e.key.repeat) continue;
+            LOGI("input", "Key scancode %d", e.key.keysym.scancode);
+            if (!on_key(classify(e.key))) return false;
+        }
+        if (quit_) return false;
+
+        Screen screen = current();
+        if (screen == Screen::Streaming) {
+            if (!stream_->running()) {
+                auto why = stream_->end_reason();
+                LOGI("main", "Stream ended (%d)", static_cast<int>(why));
+                stop_stream();
+                show_error("The stream ended",
+                           why == Stream::EndReason::ConsoleDisconnected
+                               ? "Your Xbox ended the stream. This happens after a while with no controller input."
+                               : "The connection to your Xbox was lost.",
+                           "OK  Reconnect          BACK  Exit");
+            } else {
+                if (sink_.take_keyframe_request()) stream_->request_keyframe();
+                if (sink_.failed()) {
+                    stop_stream();
+                    show_error("Couldn\xE2\x80\x99t start the video", "The TV\xE2\x80\x99s video decoder failed to open.",
+                               "OK  Try again          BACK  Exit");
+                }
+                if (std::chrono::steady_clock::now() - last_stats_ > std::chrono::seconds(5)) {
+                    log_stats(*stream_, sink_);
+                    last_stats_ = std::chrono::steady_clock::now();
+                }
+            }
+        }
+        draw(current(), t);
+        return true;
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            cancel_ = true;
+            if (stream_) stream_->cancel();
+        }
+        finish_worker();
+        stop_stream();
+    }
+
+private:
+    Screen current() {
+        std::lock_guard<std::mutex> lock(m_);
+        return screen_;
+    }
+
+    // False to exit the app.
+    bool on_key(Key k) {
+        switch (current()) {
+            case Screen::SignIn:
+                return k != Key::Back && k != Key::Exit;
+            case Screen::Connecting:
+                if (k == Key::Back || k == Key::Exit) {
+                    // Cancel the connection attempt; the worker unwinds and the app exits.
+                    std::lock_guard<std::mutex> lock(m_);
+                    cancel_ = true;
+                    if (stream_) stream_->cancel();
+                    busy_title_ = "Cancelling\xE2\x80\xA6";
+                    busy_detail_ = "";
+                    quit_after_worker_ = true;
+                }
+                return true;
+            case Screen::Streaming:
+                // Remote-as-gamepad and the in-stream menu come later: Back/Exit still end the stream.
+                return k != Key::Back && k != Key::Exit;
+            case Screen::Error:
+                if (k == Key::Ok) start();
+                return k != Key::Back && k != Key::Exit;
+        }
+        return true;
+    }
+
+    void draw(Screen screen, double t) {
+        if (screen == Screen::Streaming) {
+            // Transparent: the hardware video plane is underneath. Only needs drawing once.
+            if (!drew_transparent_) {
+                ui_.clear({0, 0, 0, 0});
+                SDL_RenderPresent(ui_.renderer());
+                drew_transparent_ = true;
+            }
+            return;
+        }
+        drew_transparent_ = false;
+        std::unique_lock<std::mutex> lock(m_);
+        switch (screen) {
+            case Screen::SignIn: {
+                screens::SignIn s = signin_;
+                s.seconds_left = std::max(0.0, std::chrono::duration<double>(code_deadline_ -
+                                                                              std::chrono::steady_clock::now())
+                                                   .count());
+                lock.unlock();
+                screens::sign_in(ui_, s, t);
+                break;
+            }
+            case Screen::Connecting: {
+                std::string title = busy_title_, detail = busy_detail_;
+                lock.unlock();
+                screens::busy(ui_, title, detail, t);
+                break;
+            }
+            case Screen::Error: {
+                std::string title = err_title_, msg = err_msg_, hint = err_hint_;
+                lock.unlock();
+                screens::error(ui_, title, msg, hint);
+                break;
+            }
+            case Screen::Streaming:
+                break;
+        }
+        SDL_RenderPresent(ui_.renderer());
+    }
+
+    void show_error(const std::string &title, const std::string &msg, const std::string &hint) {
+        std::lock_guard<std::mutex> lock(m_);
+        err_title_ = title;
+        err_msg_ = msg;
+        err_hint_ = hint;
+        screen_ = Screen::Error;
+    }
+
+    void set_busy(const std::string &title, const std::string &detail) {
+        std::lock_guard<std::mutex> lock(m_);
+        busy_title_ = title;
+        busy_detail_ = detail;
+        screen_ = Screen::Connecting;
+    }
+
+    // Worker thread: sign in if needed, then find the console and start the stream.
+    void flow() {
+        try {
+            while (!auth_.has_refresh_token()) {
+                try {
+                    auth_.login(
+                        [this](const std::string &uri, const std::string &code, int expires_in) {
+                            LOGI("auth", "Sign-in code shown (expires in %d s)", expires_in);
+                            std::lock_guard<std::mutex> lock(m_);
+                            signin_.uri = uri;
+                            signin_.code = code;
+                            code_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(expires_in);
+                        },
+                        [this] { return cancel_.load(); });
+                } catch (const Auth::Expired &) {
+                    LOGI("auth", "Code expired; getting a new one");
+                    std::lock_guard<std::mutex> lock(m_);
+                    signin_.code.clear();
+                }
+            }
+            set_busy("Connecting to your Xbox", "Finding your console");
+            auto stream = std::make_unique<Stream>(auth_, sink_);
+            Stream *sp = stream.get();
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                if (cancel_) throw Stream::Cancelled();
+                stream_ = std::move(stream);
+            }
+            auto consoles = sp->list_consoles();
+            if (consoles.empty()) throw std::runtime_error("No consoles found on this account.");
+            const auto &c = consoles[0];
+            LOGI("main", "Console: %s (%s) %s", c.name.c_str(), c.type.c_str(), c.power_state.c_str());
+            set_busy("Connecting to " + c.name, "Starting the stream");
+            sp->start(c.server_id);
+            last_stats_ = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lock(m_);
+            if (cancel_) throw Stream::Cancelled();
+            screen_ = Screen::Streaming;
+        } catch (const Auth::Cancelled &) {
+            LOGI("main", "Sign-in cancelled");
+        } catch (const Stream::Cancelled &) {
+            LOGI("main", "Connection cancelled");
+        } catch (const std::exception &e) {
+            LOGE("main", "%s", e.what());
+            bool signed_in = auth_.has_refresh_token();
+            show_error(signed_in ? "Couldn\xE2\x80\x99t connect" : "Couldn\xE2\x80\x99t sign in", e.what(),
+                       "OK  Try again          BACK  Exit");
+        }
+        if (quit_after_worker_) quit_ = true;
+    }
+
+    void finish_worker() {
+        if (worker_.joinable()) worker_.join();
+    }
+
+    // Main thread only, with the worker finished or not touching the stream.
+    void stop_stream() {
+        std::unique_ptr<Stream> s;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            s = std::move(stream_);
+        }
+        if (!s) return;
+        s->stop();
+        sink_.close();
+    }
+
+    Auth &auth_;
+    Ss4sSink &sink_;
+    ui::Ui &ui_;
+    std::thread worker_;
+    std::mutex m_;
+    Screen screen_ = Screen::Connecting;
+    screens::SignIn signin_;
+    std::chrono::steady_clock::time_point code_deadline_{};
+    std::string busy_title_, busy_detail_, err_title_, err_msg_, err_hint_;
+    std::unique_ptr<Stream> stream_;
+    std::atomic<bool> cancel_{false}, quit_{false}, quit_after_worker_{false};
+    bool drew_transparent_ = false;
+    std::chrono::steady_clock::time_point last_stats_{};
+};
+
+}  // namespace
+
 int main(int argc, char *argv[]) {
     app_setup();
     LOGI("main", "Xbox Stream starting; APPID=%s HOME=%s", getenv("APPID") ? getenv("APPID") : "-",
@@ -207,96 +505,23 @@ int main(int argc, char *argv[]) {
     }
     SDL_Window *win = SDL_CreateWindow("Xbox Stream", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1920,
                                        1080, SDL_WINDOW_FULLSCREEN);
-    SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+    SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    SDL_RenderSetLogicalSize(ren, 1920, 1080);
     SS4S_PostInit(argc, argv);
-    // Transparent window: the hardware video plane sits underneath the UI layer.
-    SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
-    SDL_RenderClear(ren);
-    SDL_RenderPresent(ren);
 
     SS4S_Player *player = SS4S_PlayerOpen();
-    Ss4sSink sink(player);
     int ret = 0;
     {
+        Ss4sSink sink(player);
         std::string home = getenv("HOME") ? getenv("HOME") : ".";
         Auth auth(home + "/conf/tokens.json");
-        std::unique_ptr<Stream> stream;
-        std::atomic<bool> connected{false};
-        std::string error;
-
-        // Connect on a worker thread so the window keeps handling events.
-        std::thread connector([&] {
-            try {
-                if (!auth.has_refresh_token()) throw std::runtime_error("Not signed in (no conf/tokens.json yet)");
-                stream = std::make_unique<Stream>(auth, sink);
-                auto consoles = stream->list_consoles();
-                if (consoles.empty()) throw std::runtime_error("No consoles found");
-                LOGI("main", "Console: %s (%s) %s", consoles[0].name.c_str(), consoles[0].type.c_str(),
-                     consoles[0].power_state.c_str());
-                stream->start(consoles[0].server_id);
-                connected = true;
-            } catch (const std::exception &e) {
-                error = e.what();
-                LOGE("main", "%s", e.what());
-                SDL_Event q = {};
-                q.type = SDL_QUIT;
-                SDL_PushEvent(&q);
-            }
-        });
-
-        bool quit = false;
-        auto last_stats = std::chrono::steady_clock::now();
-        while (!quit) {
-            SDL_Event e;
-            while (SDL_PollEvent(&e)) {
-                if (e.type == SDL_QUIT) quit = true;
-                else if (e.type == SDL_KEYDOWN) {
-                    LOGI("input", "Key %s (scancode %d)", SDL_GetKeyName(e.key.keysym.sym), e.key.keysym.scancode);
-                    if (e.key.keysym.scancode == SDL_SCANCODE_AC_BACK || e.key.keysym.sym == SDLK_ESCAPE) quit = true;
-                }
-            }
-            if (connected) {
-                if (!stream->running()) {
-                    LOGI("main", "Stream ended");
-                    quit = true;
-                }
-                if (sink.take_keyframe_request()) stream->request_keyframe();
-                if (sink.failed()) {
-                    LOGE("main", "Decoder failed to open");
-                    quit = true;
-                }
-                if (std::chrono::steady_clock::now() - last_stats > std::chrono::seconds(5)) {
-                    const auto &s = stream->stats();
-                    LOGI("stats", "received %llu frames (%llu key), decoded-fed %llu, feed errors %llu, audio %llu",
-                         (unsigned long long) s.video_frames, (unsigned long long) s.keyframes,
-                         (unsigned long long) sink.fed(), (unsigned long long) sink.errors(),
-                         (unsigned long long) s.audio_packets);
-                    LOGI("stats", "audio: %llu samples decoded, %llu concealed, %llu decode errors, %llu feed errors",
-                         (unsigned long long) sink.audio().decoded(), (unsigned long long) sink.audio().concealed(),
-                         (unsigned long long) sink.audio().errors(), (unsigned long long) sink.audio_feed_errors());
-                    unsigned int ndl_remain = 0;
-                    int ndl_rc = NDL_DirectAudioCheckBufferSize(&ndl_remain);
-                    auto range = sink.take_buffer_range();
-                    LOGI("stats", "audio buffer now %.0f ms (rc=%d), range %.0f-%.0f ms over last 5 s; "
-                                  "feed rate %.1f samples/s; dropped %.0f ms in total",
-                         ndl_remain / 192.0, ndl_rc, range.first == ~0u ? 0 : range.first / 192.0,
-                         range.second / 192.0, sink.audio_feed_rate(), sink.audio_dropped() / 48.0);
-                    if (auto r = stream->recovery_stats())
-                        LOGI("stats", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, "
-                                      "%llu nacks, %llu keyframe requests",
-                             (unsigned long long) r->packets, (unsigned long long) r->missing,
-                             (unsigned long long) r->recovered, (unsigned long long) r->rtx,
-                             (unsigned long long) r->lost, (unsigned long long) r->nacks,
-                             (unsigned long long) r->plis);
-                    last_stats = std::chrono::steady_clock::now();
-                }
-            }
+        ui::Ui ui(ren, {"/usr/share/fonts", home + "/fonts"});
+        App app(auth, sink, ui);
+        app.start();
+        auto t0 = std::chrono::steady_clock::now();
+        while (app.tick(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()))
             SDL_Delay(16);
-        }
-        if (connector.joinable()) connector.join();
-        if (stream) stream->stop();
-        sink.close();
-        ret = error.empty() ? 0 : 1;
+        app.shutdown();
     }
     SS4S_PlayerClose(player);
     SDL_DestroyRenderer(ren);
