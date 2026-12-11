@@ -345,6 +345,9 @@ static int64_t steady_ms() {
 int Stream::idle_kick_seconds() const {
     int64_t at = idle_kick_at_ms_;
     if (!at) return 0;
+    // The console sends no cancel when local controller input wakes it, so the banner is only a
+    // brief notice (the console also dims the screen); a remote press clears it sooner.
+    if (steady_ms() - idle_warned_at_ms_ > 10000) return 0;
     int64_t left = (at - steady_ms() + 999) / 1000;
     return left > 0 ? static_cast<int>(left) : 0;
 }
@@ -365,6 +368,7 @@ void Stream::on_message_channel(const std::string &msg) {
             // Not a disconnect: a heads-up that it will kick us after secondsUntilKick without input.
             int secs = reason.value("secondsUntilKick", 120);
             LOGI("message", "Console warning: %s", content.c_str());
+            idle_warned_at_ms_ = steady_ms();
             idle_kick_at_ms_ = steady_ms() + secs * 1000LL;
             send_text(message_, json{{"type", "TransactionComplete"}, {"content", "\"\""},
                                      {"id", data.value("id", "")}, {"cv", ""}}.dump());

@@ -273,6 +273,7 @@ std::string disconnect_detail(const std::string &raw) {
             {"KickByNewSession", "another device started streaming from this Xbox."},
             {"KickForNoClientConnection", "the Xbox stopped hearing from this TV."},
             {"KickForStopCommand", "the stream was stopped."},
+            {"KickForBeingIdle", "no controller input for a while."},
         };
         std::string code = j["reason"];
         for (const auto &[k, text] : known)
