@@ -56,6 +56,14 @@ public:
     // QR code of `data` with quiet zone, on a white square of side `size` at x,y. False if too long.
     bool qr(const std::string &data, int x, int y, int size);
 
+    // Decodes a JPEG/PNG into a texture (caller owns it; SDL_DestroyTexture). With `circle`, pixels
+    // outside the inscribed circle become transparent (anti-aliased edge). Null on failure.
+    SDL_Texture *load_image(const std::string &bytes, bool circle);
+    void image(SDL_Texture *tex, int x, int y, int w, int h);
+
+    // Rounded rectangle outline of thickness t drawn outside the box (focus highlight).
+    void focus_ring(int x, int y, int w, int h, int radius, int t, Color c);
+
     // Spinner: `t` in seconds.
     void spinner(int cx, int cy, int radius, double t, Color c);
 

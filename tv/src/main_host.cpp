@@ -94,6 +94,22 @@ int main(int argc, char *argv[]) {
             if (cmd == "login") return 0;
         }
 
+        if (cmd == "profile") {
+            // Masked: shows which fields came back without printing personal details.
+            auto mask = [](const std::string &v) {
+                return v.empty() ? std::string("(empty)") : v.substr(0, 2) + "*** (" + std::to_string(v.size()) + " chars)";
+            };
+            Profile p = auth.profile();
+            printf("gamertag:     %s\ndisplay name: %s\nreal name:    %s\nemail:        %s\npicture:      %s\n",
+                   mask(p.gamertag).c_str(), mask(p.display_name).c_str(), mask(p.real_name).c_str(),
+                   mask(p.email).c_str(), p.picture_url.substr(0, p.picture_url.find('?')).c_str());
+            auto img = http::get(p.picture_url + "&w=208&h=208&format=png");
+            printf("picture fetch: HTTP %ld, %zu bytes, starts %02x %02x %02x %02x\n", img.status, img.body.size(),
+                   img.body.size() > 3 ? (unsigned char) img.body[0] : 0, img.body.size() > 3 ? (unsigned char) img.body[1] : 0,
+                   img.body.size() > 3 ? (unsigned char) img.body[2] : 0, img.body.size() > 3 ? (unsigned char) img.body[3] : 0);
+            return 0;
+        }
+
         std::unique_ptr<FileSink> file;  // only created for `stream`, so other commands leave no file
         struct NullSink : MediaSink {
             void video_frame(const std::byte *, size_t, bool, uint32_t) override {}

@@ -10,6 +10,13 @@
 #define STBTT_STATIC
 #include "stb_truetype.h"
 
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#include "stb_image.h"
+
 extern "C" {
 #include "qrcodegen.h"
 }
@@ -163,6 +170,62 @@ void Ui::rounded(int x, int y, int w, int h, int r, Color c) {
         int inset = r - static_cast<int>(std::lround(std::sqrt(std::max(0.0, double(r) * r - dy * dy))));
         fill(x + inset, y + i, w - 2 * inset, 1, c);
         fill(x + inset, y + h - 1 - i, w - 2 * inset, 1, c);
+    }
+}
+
+SDL_Texture *Ui::load_image(const std::string &bytes, bool circle) {
+    int w = 0, h = 0, n = 0;
+    unsigned char *px = stbi_load_from_memory(reinterpret_cast<const unsigned char *>(bytes.data()),
+                                              static_cast<int>(bytes.size()), &w, &h, &n, 4);
+    if (!px) {
+        LOGW("ui", "Image decode failed: %s", stbi_failure_reason());
+        return nullptr;
+    }
+    std::vector<uint32_t> argb(static_cast<size_t>(w) * h);
+    double cx = w / 2.0, cy = h / 2.0, r = std::min(w, h) / 2.0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const unsigned char *p = px + (static_cast<size_t>(y) * w + x) * 4;
+            double a = p[3];
+            if (circle) {
+                double d = std::hypot(x + 0.5 - cx, y + 0.5 - cy);
+                a *= std::clamp(r - d + 0.5, 0.0, 1.0);
+            }
+            argb[static_cast<size_t>(y) * w + x] =
+                (uint32_t(a) << 24) | (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+        }
+    stbi_image_free(px);
+    SDL_Texture *tex = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (!tex) return nullptr;
+    SDL_UpdateTexture(tex, nullptr, argb.data(), w * 4);
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    return tex;
+}
+
+void Ui::image(SDL_Texture *tex, int x, int y, int w, int h) {
+    SDL_Rect dst{x, y, w, h};
+    SDL_RenderCopy(ren_, tex, nullptr, &dst);
+}
+
+void Ui::focus_ring(int x, int y, int w, int h, int radius, int t, Color c) {
+    // Scanlines of the outer rounded rect, minus the inner rounded rect (the box itself).
+    auto inset = [](int row, int height, int rad) {
+        double dy = row < rad ? rad - row - 0.5 : row >= height - rad ? row - (height - rad) + 0.5 : -1;
+        if (dy < 0) return 0;
+        return rad - static_cast<int>(std::lround(std::sqrt(std::max(0.0, double(rad) * rad - dy * dy))));
+    };
+    int ox = x - t, oy = y - t, ow = w + 2 * t, oh = h + 2 * t, orad = radius + t;
+    for (int i = 0; i < oh; i++) {
+        int outer = inset(i, oh, orad);
+        int row_in = i - t;
+        if (row_in < 0 || row_in >= h) {
+            fill(ox + outer, oy + i, ow - 2 * outer, 1, c);
+        } else {
+            int inner = inset(row_in, h, radius);
+            fill(ox + outer, oy + i, (x + inner) - (ox + outer), 1, c);
+            int rx = x + w - inner;
+            fill(rx, oy + i, (ox + ow - outer) - rx, 1, c);
+        }
     }
 }
 

@@ -40,6 +40,12 @@ struct StreamStats {
     std::atomic<uint64_t> video_frames{0}, video_bytes{0}, keyframes{0}, audio_packets{0};
 };
 
+// Gamepad button bits for the input channel (as in xbox-xcloud-player).
+namespace pad {
+constexpr uint16_t kNexus = 2, kMenu = 4, kView = 8, kA = 16, kB = 32, kX = 64, kY = 128, kUp = 256, kDown = 512,
+                   kLeft = 1024, kRight = 2048, kLB = 4096, kRB = 8192, kLS = 16384, kRS = 32768;
+}
+
 class Stream {
 public:
     Stream(Auth &auth, MediaSink &sink);
@@ -63,6 +69,9 @@ public:
 
     bool running() const { return running_ && !ended_; }
     void request_keyframe();
+
+    // Virtual gamepad 0 (the TV remote): sends a gamepad report with these buttons held.
+    void send_gamepad(uint16_t buttons);
     const StreamStats &stats() const { return stats_; }
     // Video packet-loss recovery counters (null until connected).
     const RecoveryStats *recovery_stats() const { return recovery_ ? &recovery_->stats() : nullptr; }
@@ -93,6 +102,8 @@ private:
     std::atomic<bool> handshake_done_{false}, keyframe_wanted_{false};
     std::shared_ptr<RtpRecovery> recovery_;
     std::atomic<bool> running_{false}, ended_{false}, cancelled_{false};
+    std::atomic<uint32_t> input_seq_{1};
+    rtc::binary input_header(uint16_t report_type, size_t total);
     std::atomic<EndReason> end_reason_{EndReason::None};
     void end(EndReason why);
     void check_cancel() const {

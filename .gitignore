@@ -20,3 +20,6 @@ third_party/
 
 # Captured streams
 *.h264
+
+# Design mock-ups (may show account details)
+mock-images/

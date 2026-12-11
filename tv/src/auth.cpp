@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <thread>
 
@@ -29,6 +30,26 @@ const Headers kXblHeaders = {{"x-xbl-contract-version", "1"},
 double now() {
     using namespace std::chrono;
     return duration<double>(system_clock::now().time_since_epoch()).count();
+}
+
+// Payload of a JWT (base64url JSON); null if malformed. Not verified: only used for display.
+json jwt_claims(const std::string &jwt) {
+    size_t a = jwt.find('.'), b = jwt.find('.', a + 1);
+    if (a == std::string::npos || b == std::string::npos) return nullptr;
+    std::string in = jwt.substr(a + 1, b - a - 1), out;
+    int val = 0, bits = 0;
+    for (char c : in) {
+        int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26
+              : c >= '0' && c <= '9' ? c - '0' + 52 : c == '-' || c == '+' ? 62 : c == '_' || c == '/' ? 63 : -1;
+        if (d < 0) break;
+        val = (val << 6) | d;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += static_cast<char>((val >> bits) & 0xFF);
+        }
+    }
+    return json::parse(out, nullptr, false);
 }
 
 [[noreturn]] void fail(const std::string &what, const Response &r) {
@@ -122,14 +143,21 @@ std::string Auth::refresh_msa() {
                                          {"grant_type", "refresh_token"},
                                          {"refresh_token", refresh_token_},
                                          {"scope", kScope}});
-    if (!r.ok()) fail("Token refresh (sign in again)", r);
+    if (r.status == 400 || r.status == 401) {
+        // invalid_grant etc.: the refresh token is no good any more.
+        LOGW("auth", "Refresh rejected (%ld): %s", r.status, r.body.substr(0, 200).c_str());
+        sign_out();
+        throw SignInRejected();
+    }
+    if (!r.ok()) fail("Token refresh", r);
     json tok = r.json_body();
     refresh_token_ = tok.value("refresh_token", refresh_token_);
+    if (tok.contains("id_token")) id_claims_ = jwt_claims(tok.value("id_token", ""));
     save();
     return tok.value("access_token", "");
 }
 
-void Auth::fetch_xhome(const std::string &msa_access_token) {
+std::string Auth::xbl_user_token(const std::string &msa_access_token) {
     auto u = http::post_json("https://user.auth.xboxlive.com/user/authenticate",
                              {{"Properties", {{"AuthMethod", "RPS"},
                                               {"RpsTicket", "d=" + msa_access_token},
@@ -138,10 +166,61 @@ void Auth::fetch_xhome(const std::string &msa_access_token) {
                               {"TokenType", "JWT"}},
                              kXblHeaders);
     if (!u.ok()) fail("Xbox user auth", u);
+    return u.json_body().value("Token", "");
+}
 
+Profile Auth::profile() {
+    std::string access = refresh_msa();
+    std::string user = xbl_user_token(access);
+    fetch_xhome_with_user_token(user);  // same refresh serves the stream later
+    save();
+
+    Profile p;
+    if (id_claims_.is_object()) {
+        p.real_name = id_claims_.value("name", "");
+        p.email = id_claims_.value("email", id_claims_.value("preferred_username", ""));
+    }
+
+    // XSTS for Xbox Live services, then the profile settings.
+    auto x = http::post_json("https://xsts.auth.xboxlive.com/xsts/authorize",
+                             {{"Properties", {{"SandboxId", "RETAIL"}, {"UserTokens", {user}}}},
+                              {"RelyingParty", "http://xboxlive.com"},
+                              {"TokenType", "JWT"}},
+                             kXblHeaders);
+    if (!x.ok()) fail("XSTS (xboxlive)", x);
+    json xj = x.json_body();
+    json xui = xj["DisplayClaims"]["xui"][0];
+    std::string uhs = xui.value("uhs", ""), xid = xui.value("xid", "");
+    p.gamertag = xui.value("gtg", "");
+
+    auto r = http::get("https://profile.xboxlive.com/users/xuid(" + xid + ")/profile/settings?settings="
+                       "GameDisplayName,Gamertag,ModernGamertag,ModernGamertagSuffix,GameDisplayPicRaw",
+                       {{"Authorization", "XBL3.0 x=" + uhs + ";" + xj.value("Token", "")},
+                        {"x-xbl-contract-version", "3"},
+                        {"Accept", "application/json"}});
+    if (!r.ok()) {
+        LOGW("auth", "Profile lookup failed (%ld)", r.status);
+        return p;
+    }
+    json body = r.json_body();
+    std::map<std::string, std::string> settings;
+    for (const auto &s : body["profileUsers"][0]["settings"]) settings[s.value("id", "")] = s.value("value", "");
+    std::string modern = settings["ModernGamertag"], suffix = settings["ModernGamertagSuffix"];
+    if (!modern.empty()) p.gamertag = suffix.empty() ? modern : modern + "#" + suffix;
+    else if (!settings["Gamertag"].empty()) p.gamertag = settings["Gamertag"];
+    p.display_name = settings["GameDisplayName"].empty() ? p.gamertag : settings["GameDisplayName"];
+    p.picture_url = settings["GameDisplayPicRaw"];
+    return p;
+}
+
+void Auth::fetch_xhome(const std::string &msa_access_token) {
+    fetch_xhome_with_user_token(xbl_user_token(msa_access_token));
+}
+
+void Auth::fetch_xhome_with_user_token(const std::string &user_token) {
     auto x = http::post_json("https://xsts.auth.xboxlive.com/xsts/authorize",
                              {{"Properties", {{"SandboxId", "RETAIL"},
-                                              {"UserTokens", {u.json_body().value("Token", "")}}}},
+                                              {"UserTokens", {user_token}}}},
                               {"RelyingParty", "http://gssv.xboxlive.com/"},
                               {"TokenType", "JWT"}},
                              kXblHeaders);

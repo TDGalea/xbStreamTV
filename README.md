@@ -68,3 +68,20 @@ The streaming protocol details come from unknownskl's open-source
 xal-node's public OAuth client ID.
 
 This project is not affiliated with or endorsed by Microsoft or LG.
+
+## Using the TV app
+
+Sign in once with the code or QR code shown (microsoft.com/link). The start screen shows the
+account and consoles (refreshed every 10 s); pick a console with OK to stream.
+
+While streaming the remote is a second controller:
+
+| Remote | Controller |
+|---|---|
+| D-pad | D-pad |
+| OK / Green | A |
+| Back / Red | B |
+| Blue / Yellow | X / Y |
+| 0 | Xbox button (the remote's Guide key never reaches apps) |
+| CH+ / CH− | Menu / View |
+| Exit | In-app menu: Resume, Disconnect, Quit app |

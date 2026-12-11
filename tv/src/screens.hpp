@@ -2,6 +2,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "ui.hpp"
 
@@ -18,6 +19,31 @@ struct SignIn {
 std::string signin_qr_url(const std::string &uri, const std::string &code);
 
 void sign_in(ui::Ui &ui, const SignIn &s, double t);
+
+// Logo for the header (app's logo.png); may be null.
+void set_logo(SDL_Texture *logo);
+
+constexpr int kConsoleColumns = 3;  // console tiles per row on the start screen
+
+struct ConsoleTile {
+    std::string name;
+    std::string type;         // API value, e.g. XboxSeriesX
+    std::string power_state;  // API value, e.g. On, ConnectedStandby
+};
+
+struct Home {
+    std::string gamertag, real_name, email;
+    SDL_Texture *avatar = nullptr;  // round gamerpic, may be null
+    std::vector<ConsoleTile> consoles;
+    int focus = 1;                  // 0 = Sign out button, 1.. = consoles[focus - 1]
+    bool confirm_sign_out = false;  // dialog shown
+    int dialog_focus = 1;           // 0 = Sign out, 1 = Cancel
+};
+
+void home(ui::Ui &ui, const Home &h);
+
+// In-stream menu drawn over the video (transparent elsewhere). focus: 0 Resume, 1 Disconnect, 2 Quit.
+void stream_menu(ui::Ui &ui, int focus);
 
 // Progress screen: spinner, title and detail line (e.g. "Connecting to <console>").
 void busy(ui::Ui &ui, const std::string &title, const std::string &detail, double t);

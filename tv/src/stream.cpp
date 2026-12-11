@@ -325,21 +325,41 @@ void Stream::on_message_channel(const std::string &msg) {
     }
 }
 
+// Input report header: u16 report type, u32 sequence, f64 timestamp (ms); little-endian, as on
+// both ARM and x86.
+rtc::binary Stream::input_header(uint16_t report_type, size_t total) {
+    rtc::binary b(total);
+    uint32_t seq = input_seq_++;
+    double ts = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    memcpy(b.data(), &report_type, 2);
+    memcpy(b.data() + 2, &seq, 4);
+    memcpy(b.data() + 6, &ts, 8);
+    return b;
+}
+
+void Stream::send_gamepad(uint16_t buttons) {
+    if (!input_ || !input_->isOpen() || !handshake_done_) return;
+    // Gamepad report (type 2): u8 count, then per pad: u8 index, u16 buttons, 4 x i16 sticks,
+    // 2 x u16 triggers, u32 physicality, u32 virtual physicality.
+    rtc::binary b = input_header(2, 14 + 1 + 23);
+    b[14] = std::byte{1};
+    b[15] = std::byte{0};
+    memcpy(b.data() + 16, &buttons, 2);  // sticks and triggers stay zero
+    uint32_t one = 1;
+    memcpy(b.data() + 30, &one, 4);
+    memcpy(b.data() + 34, &one, 4);
+    input_->send(b);
+}
+
 void Stream::after_handshake() {
     LOGI("stream", "Handshake acknowledged; authorising control channel");
     send_text(control_, json{{"message", "authorizationRequest"},
                              {"accessKey", "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"}}.dump());
-    for (bool added : {true, false})
-        send_text(control_, json{{"message", "gamepadChanged"}, {"gamepadIndex", 0}, {"wasAdded", added}}.dump());
+    // Gamepad 0 is the TV remote (a virtual controller); the console's own controllers are separate.
+    send_text(control_, json{{"message", "gamepadChanged"}, {"gamepadIndex", 0}, {"wasAdded", true}}.dump());
 
-    // Input channel ClientMetadata: u16 reportType=8, u32 sequence, f64 timestamp ms, u8 maxTouchpoints
-    rtc::binary meta(15);
-    uint16_t report = 8;
-    uint32_t seq = 0;
-    double ts = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    memcpy(meta.data(), &report, 2);  // little-endian on both ARM and x86
-    memcpy(meta.data() + 2, &seq, 4);
-    memcpy(meta.data() + 6, &ts, 8);
+    // Input channel ClientMetadata (report type 8): header + u8 maxTouchpoints.
+    rtc::binary meta = input_header(8, 15);
     meta[14] = std::byte{1};
     if (input_->isOpen()) input_->send(meta);
 

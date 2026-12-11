@@ -21,7 +21,33 @@ int main(int argc, char *argv[]) {
     SDL_Renderer *ren = SDL_CreateSoftwareRenderer(surf);
     ui::Ui ui(ren, {argv[1], "/usr/share/fonts/truetype/dejavu"});
 
+    // Placeholder gamerpic: a generated gradient JPEG-free PNG isn't needed; use a file if given.
+    SDL_Texture *avatar = nullptr;
+    if (argc > 3) {
+        FILE *f = fopen(argv[3], "rb");
+        std::string bytes;
+        char buf[65536];
+        size_t n;
+        while (f && (n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
+        if (f) fclose(f);
+        avatar = ui.load_image(bytes, true);
+    }
+    screens::Home home{"Player#1234", "Alex Example", "alex@example.com", avatar,
+                       {{"Living Room", "XboxSeriesX", "On"}, {"Bedroom", "XboxOneS", "ConnectedStandby"}, {"Example", "XboxSeriesX", "Off"}}};
+    if (argc > 4) {
+        FILE *f = fopen(argv[4], "rb");
+        std::string bytes;
+        char buf[65536];
+        size_t n;
+        while (f && (n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
+        if (f) fclose(f);
+        screens::set_logo(ui.load_image(bytes, false));
+    }
     std::vector<std::pair<std::string, std::function<void()>>> shots = {
+        {"home", [&] { screens::home(ui, home); }},
+        {"home-signout", [&] { auto h = home; h.focus = 0; screens::home(ui, h); }},
+        {"home-confirm", [&] { auto h = home; h.focus = 0; h.confirm_sign_out = true; screens::home(ui, h); }},
+        {"home-empty", [&] { auto h = home; h.consoles.clear(); h.avatar = nullptr; screens::home(ui, h); }},
         {"signin", [&] { screens::sign_in(ui, {"https://www.microsoft.com/link", "ABCD1234", 872, ""}, 0.3); }},
         {"signin-wait", [&] { screens::sign_in(ui, {"", "", 0, ""}, 0.3); }},
         {"connecting", [&] { screens::busy(ui, "Connecting to your Xbox", "Starting the stream", 0.5); }},

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -216,7 +217,7 @@ void log_stats(Stream &stream, Ss4sSink &sink) {
              (unsigned long long) r->plis);
 }
 
-enum class Key { None, Ok, Back, Exit, Other };
+enum class Key { None, Ok, Back, Exit, Up, Down, Left, Right, Other };
 
 Key classify(const SDL_KeyboardEvent &k) {
     switch (k.keysym.scancode) {
@@ -230,34 +231,61 @@ Key classify(const SDL_KeyboardEvent &k) {
             return Key::Back;
         case SDL_SCANCODE_WEBOS_EXIT:
             return Key::Exit;
+        case SDL_SCANCODE_UP:
+            return Key::Up;
+        case SDL_SCANCODE_DOWN:
+            return Key::Down;
+        case SDL_SCANCODE_LEFT:
+            return Key::Left;
+        case SDL_SCANCODE_RIGHT:
+            return Key::Right;
         default:
-            break;
+            return Key::Other;
     }
-    if (k.keysym.sym == SDLK_ESCAPE) return Key::Back;
-    return Key::Other;
 }
 
-// Screens and the worker thread that does the slow parts (sign-in, finding the console, starting
-// the session). The main thread owns SDL: it draws the current screen and handles the remote.
+// Remote button -> gamepad button while streaming (0 = not a gamepad button).
+uint16_t pad_button(SDL_Scancode sc) {
+    switch (static_cast<int>(sc)) {
+        case SDL_SCANCODE_UP: return pad::kUp;
+        case SDL_SCANCODE_DOWN: return pad::kDown;
+        case SDL_SCANCODE_LEFT: return pad::kLeft;
+        case SDL_SCANCODE_RIGHT: return pad::kRight;
+        case SDL_SCANCODE_RETURN:
+        case SDL_SCANCODE_KP_ENTER:
+        case SDL_SCANCODE_WEBOS_GREEN: return pad::kA;
+        case SDL_SCANCODE_WEBOS_BACK:
+        case SDL_SCANCODE_ESCAPE:
+        case SDL_SCANCODE_WEBOS_RED: return pad::kB;
+        case SDL_SCANCODE_WEBOS_BLUE: return pad::kX;
+        case SDL_SCANCODE_WEBOS_YELLOW: return pad::kY;
+        case SDL_SCANCODE_0:  // the Guide button never reaches apps on webOS 4
+        case SDL_SCANCODE_WEBOS_GUIDE: return pad::kNexus;
+        case SDL_SCANCODE_WEBOS_CH_UP: return pad::kMenu;
+        case SDL_SCANCODE_WEBOS_CH_DOWN: return pad::kView;
+        default: return 0;
+    }
+}
+
+const char *kRetryHint = "OK  Try again          BACK  Back";
+
+// Screens, and a worker thread for the slow parts (sign-in, profile, starting a session).
+// The main thread owns SDL: it draws the current screen and handles the remote.
 class App {
 public:
     App(Auth &auth, Ss4sSink &sink, ui::Ui &ui) : auth_(auth), sink_(sink), ui_(ui) {}
-    ~App() { finish_worker(); }
+    ~App() {
+        shutdown();
+        if (avatar_) SDL_DestroyTexture(avatar_);
+    }
 
-    enum class Screen { SignIn, Connecting, Streaming, Error };
+    enum class Screen { SignIn, Busy, Home, Streaming, Error };
 
-    void start() {
-        finish_worker();
-        stop_stream();  // a failed attempt may have left a session open
-        {
-            std::lock_guard<std::mutex> lock(m_);
-            cancel_ = false;
-            screen_ = auth_.has_refresh_token() ? Screen::Connecting : Screen::SignIn;
-            signin_ = {};
-            busy_title_ = "Connecting to your Xbox";
-            busy_detail_ = "";
-        }
-        worker_ = std::thread([this] { flow(); });
+    // Sign in if needed, then load the profile and consoles and show the start screen.
+    void load_home() {
+        run([this] { job_home(); }, auth_.has_refresh_token() ? "Loading your profile" : "");
+        on_error_ok_ = [this] { load_home(); };
+        on_error_back_ = [this] { quit_ = true; };
     }
 
     // One pass of the main loop: input, stream housekeeping, drawing. False when the app should exit.
@@ -265,36 +293,18 @@ public:
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) return false;
-            if (e.type != SDL_KEYDOWN || e.key.repeat) continue;
+            if (e.type != SDL_KEYDOWN && e.type != SDL_KEYUP) continue;
+            if (current() == Screen::Streaming && !menu_open_) {
+                stream_key(e.key, e.type == SDL_KEYDOWN);
+                continue;
+            }
+            if (e.type != SDL_KEYDOWN) continue;
             LOGI("input", "Key scancode %d", e.key.keysym.scancode);
-            if (!on_key(classify(e.key))) return false;
+            on_key(classify(e.key));
         }
         if (quit_) return false;
-
-        Screen screen = current();
-        if (screen == Screen::Streaming) {
-            if (!stream_->running()) {
-                auto why = stream_->end_reason();
-                LOGI("main", "Stream ended (%d)", static_cast<int>(why));
-                stop_stream();
-                show_error("The stream ended",
-                           why == Stream::EndReason::ConsoleDisconnected
-                               ? "Your Xbox ended the stream. This happens after a while with no controller input."
-                               : "The connection to your Xbox was lost.",
-                           "OK  Reconnect          BACK  Exit");
-            } else {
-                if (sink_.take_keyframe_request()) stream_->request_keyframe();
-                if (sink_.failed()) {
-                    stop_stream();
-                    show_error("Couldn\xE2\x80\x99t start the video", "The TV\xE2\x80\x99s video decoder failed to open.",
-                               "OK  Try again          BACK  Exit");
-                }
-                if (std::chrono::steady_clock::now() - last_stats_ > std::chrono::seconds(5)) {
-                    log_stats(*stream_, sink_);
-                    last_stats_ = std::chrono::steady_clock::now();
-                }
-            }
-        }
+        if (current() == Screen::Streaming) watch_stream();
+        if (current() == Screen::Home) maybe_refresh();
         draw(current(), t);
         return true;
     }
@@ -315,90 +325,230 @@ private:
         return screen_;
     }
 
-    // False to exit the app.
-    bool on_key(Key k) {
+    void set_screen(Screen s) {
+        std::lock_guard<std::mutex> lock(m_);
+        screen_ = s;
+    }
+
+    // Starts `job` on the worker thread (after the previous one), showing a busy screen titled
+    // `busy_title` unless it is empty.
+    void run(std::function<void()> job, const std::string &busy_title) {
+        finish_worker();
+        stop_stream();  // a failed attempt may have left a session open
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            cancel_ = false;
+            if (!busy_title.empty()) {
+                busy_title_ = busy_title;
+                busy_detail_.clear();
+                screen_ = Screen::Busy;
+            }
+        }
+        job_finished_ = false;
+        worker_ = std::thread([this, job = std::move(job)] {
+            try {
+                job();
+            } catch (const Auth::Cancelled &) {
+                LOGI("main", "Sign-in cancelled");
+            } catch (const Stream::Cancelled &) {
+                LOGI("main", "Connection cancelled");
+            } catch (const Auth::SignInRejected &e) {
+                LOGW("main", "%s", e.what());
+                rejected_ = true;  // main thread restarts at sign-in
+            } catch (const std::exception &e) {
+                LOGE("main", "%s", e.what());
+                std::string title;
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    title = failure_title_;
+                }
+                show_error(title, e.what());
+            }
+            job_finished_ = true;
+        });
+    }
+
+    void on_key(Key k) {
         switch (current()) {
             case Screen::SignIn:
-                return k != Key::Back && k != Key::Exit;
-            case Screen::Connecting:
+                if (k == Key::Back || k == Key::Exit) quit_ = true;
+                break;
+            case Screen::Busy:
                 if (k == Key::Back || k == Key::Exit) {
-                    // Cancel the connection attempt; the worker unwinds and the app exits.
                     std::lock_guard<std::mutex> lock(m_);
                     cancel_ = true;
                     if (stream_) stream_->cancel();
                     busy_title_ = "Cancelling\xE2\x80\xA6";
-                    busy_detail_ = "";
-                    quit_after_worker_ = true;
+                    busy_detail_.clear();
+                    after_cancel_ = true;
                 }
-                return true;
-            case Screen::Streaming:
-                // Remote-as-gamepad and the in-stream menu come later: Back/Exit still end the stream.
-                return k != Key::Back && k != Key::Exit;
+                break;
+            case Screen::Home:
+                home_key(k);
+                break;
+            case Screen::Streaming:  // only reached with the in-stream menu open
+                if (k == Key::Up) menu_focus_ = std::max(0, menu_focus_ - 1);
+                else if (k == Key::Down) menu_focus_ = std::min(2, menu_focus_ + 1);
+                else if (k == Key::Back || k == Key::Exit) menu_open_ = false;
+                else if (k == Key::Ok) {
+                    menu_open_ = false;
+                    if (menu_focus_ == 1) {
+                        stop_stream();
+                        set_screen(Screen::Home);
+                        last_refresh_ = {};  // refresh the console list now
+                    } else if (menu_focus_ == 2) {
+                        quit_ = true;
+                    }
+                }
+                break;
             case Screen::Error:
-                if (k == Key::Ok) start();
-                return k != Key::Back && k != Key::Exit;
+                if (k == Key::Ok && on_error_ok_) on_error_ok_();
+                else if ((k == Key::Back || k == Key::Exit) && on_error_back_) on_error_back_();
+                break;
         }
-        return true;
     }
 
-    void draw(Screen screen, double t) {
-        if (screen == Screen::Streaming) {
-            // Transparent: the hardware video plane is underneath. Only needs drawing once.
-            if (!drew_transparent_) {
-                ui_.clear({0, 0, 0, 0});
-                SDL_RenderPresent(ui_.renderer());
-                drew_transparent_ = true;
+    // While streaming: Exit opens the menu, other remote buttons drive the virtual gamepad.
+    void stream_key(const SDL_KeyboardEvent &k, bool down) {
+        if (down && k.keysym.scancode == SDL_SCANCODE_WEBOS_EXIT) {
+            LOGI("input", "Exit: stream menu");
+            release_pad();
+            menu_open_ = true;
+            menu_focus_ = 0;
+            return;
+        }
+        uint16_t bit = pad_button(k.keysym.scancode);
+        if (!bit) {
+            if (down && !k.repeat) LOGI("input", "Unmapped key scancode %d", k.keysym.scancode);
+            return;
+        }
+        if (down && k.repeat) return;  // still held
+        uint16_t buttons = down ? (pad_buttons_ | bit) : (pad_buttons_ & ~bit);
+        if (buttons == pad_buttons_) return;
+        pad_buttons_ = buttons;
+        if (stream_) stream_->send_gamepad(buttons);
+    }
+
+    void release_pad() {
+        if (pad_buttons_ && stream_) stream_->send_gamepad(0);
+        pad_buttons_ = 0;
+    }
+
+    // Start screen: reload the console list quietly every 10 s.
+    void maybe_refresh() {
+        auto now = std::chrono::steady_clock::now();
+        if (!job_finished_ || now - last_refresh_ < std::chrono::seconds(10)) return;
+        last_refresh_ = now;
+        finish_worker();
+        job_finished_ = false;
+        worker_ = std::thread([this] {
+            try {
+                Stream lister(auth_, sink_);
+                auto consoles = lister.list_consoles();
+                std::lock_guard<std::mutex> lock(m_);
+                if (screen_ == Screen::Home) set_consoles(consoles);
+            } catch (const std::exception &e) {
+                LOGW("main", "Console refresh failed: %s", e.what());
+            }
+            job_finished_ = true;
+        });
+    }
+
+    // With m_ held. Keeps the focused console focused if it is still there.
+    void set_consoles(const std::vector<Console> &consoles) {
+        std::string focused_id = home_.focus >= 1 && home_.focus <= static_cast<int>(consoles_.size())
+                                     ? consoles_[home_.focus - 1].server_id
+                                     : "";
+        consoles_ = consoles;
+        home_.consoles.clear();
+        for (const auto &c : consoles) home_.consoles.push_back({c.name, c.type, c.power_state});
+        int n = static_cast<int>(consoles.size());
+        if (home_.focus > n) home_.focus = n;
+        for (int i = 0; i < n; i++)
+            if (consoles[i].server_id == focused_id) home_.focus = i + 1;
+    }
+
+    void home_key(Key k) {
+        std::unique_lock<std::mutex> lock(m_);
+        auto &h = home_;
+        if (h.confirm_sign_out) {
+            if (k == Key::Left || k == Key::Right) h.dialog_focus ^= 1;
+            else if (k == Key::Back) h.confirm_sign_out = false;
+            else if (k == Key::Ok) {
+                h.confirm_sign_out = false;
+                if (h.dialog_focus == 0) {
+                    lock.unlock();
+                    sign_out();
+                }
             }
             return;
         }
-        drew_transparent_ = false;
-        std::unique_lock<std::mutex> lock(m_);
-        switch (screen) {
-            case Screen::SignIn: {
-                screens::SignIn s = signin_;
-                s.seconds_left = std::max(0.0, std::chrono::duration<double>(code_deadline_ -
-                                                                              std::chrono::steady_clock::now())
-                                                   .count());
-                lock.unlock();
-                screens::sign_in(ui_, s, t);
+        int n = static_cast<int>(h.consoles.size());
+        switch (k) {
+            case Key::Left:
+                if (h.focus >= 1 && (h.focus - 1) % screens::kConsoleColumns > 0) h.focus--;
+                else h.focus = 0;  // leftmost tile -> Sign out
                 break;
-            }
-            case Screen::Connecting: {
-                std::string title = busy_title_, detail = busy_detail_;
-                lock.unlock();
-                screens::busy(ui_, title, detail, t);
+            case Key::Right:
+                if (h.focus == 0) h.focus = n > 0 ? 1 : 0;
+                else if ((h.focus - 1) % screens::kConsoleColumns < screens::kConsoleColumns - 1 && h.focus < n)
+                    h.focus++;
                 break;
-            }
-            case Screen::Error: {
-                std::string title = err_title_, msg = err_msg_, hint = err_hint_;
-                lock.unlock();
-                screens::error(ui_, title, msg, hint);
+            case Key::Up:
+                if (h.focus > screens::kConsoleColumns) h.focus -= screens::kConsoleColumns;
                 break;
-            }
-            case Screen::Streaming:
+            case Key::Down:
+                if (h.focus >= 1 && h.focus + screens::kConsoleColumns <= n) h.focus += screens::kConsoleColumns;
+                break;
+            case Key::Ok:
+                if (h.focus == 0) {
+                    h.confirm_sign_out = true;
+                    h.dialog_focus = 1;
+                } else if (h.focus <= n) {
+                    Console c = consoles_[h.focus - 1];
+                    lock.unlock();
+                    connect(c);
+                }
+                break;
+            case Key::Back:
+            case Key::Exit:
+                quit_ = true;
+                break;
+            default:
                 break;
         }
-        SDL_RenderPresent(ui_.renderer());
     }
 
-    void show_error(const std::string &title, const std::string &msg, const std::string &hint) {
-        std::lock_guard<std::mutex> lock(m_);
-        err_title_ = title;
-        err_msg_ = msg;
-        err_hint_ = hint;
-        screen_ = Screen::Error;
+    void connect(const Console &c) {
+        set_failure_title("Couldn\xE2\x80\x99t connect");
+        run([this, c] { job_connect(c); }, "Connecting to " + c.name);
+        on_error_ok_ = [this, c] { connect(c); };
+        on_error_back_ = [this] { set_screen(Screen::Home); };
     }
 
-    void set_busy(const std::string &title, const std::string &detail) {
-        std::lock_guard<std::mutex> lock(m_);
-        busy_title_ = title;
-        busy_detail_ = detail;
-        screen_ = Screen::Connecting;
+    void sign_out() {
+        LOGI("main", "Signing out");
+        finish_worker();
+        auth_.sign_out();
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            home_ = {};
+            consoles_.clear();
+            avatar_bytes_.clear();
+            avatar_dirty_ = true;
+        }
+        load_home();
     }
 
-    // Worker thread: sign in if needed, then find the console and start the stream.
-    void flow() {
-        try {
+    // Worker: sign in (if needed), then profile + consoles -> Home.
+    void job_home() {
+        set_failure_title("Couldn\xE2\x80\x99t sign in");
+        if (!auth_.has_refresh_token()) {
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                signin_ = {};
+                screen_ = Screen::SignIn;
+            }
             while (!auth_.has_refresh_token()) {
                 try {
                     auth_.login(
@@ -416,35 +566,175 @@ private:
                     signin_.code.clear();
                 }
             }
-            set_busy("Connecting to your Xbox", "Finding your console");
-            auto stream = std::make_unique<Stream>(auth_, sink_);
-            Stream *sp = stream.get();
-            {
-                std::lock_guard<std::mutex> lock(m_);
-                if (cancel_) throw Stream::Cancelled();
-                stream_ = std::move(stream);
-            }
-            auto consoles = sp->list_consoles();
-            if (consoles.empty()) throw std::runtime_error("No consoles found on this account.");
-            const auto &c = consoles[0];
+            set_busy("Loading your profile", "");
+        }
+        set_failure_title("Couldn\xE2\x80\x99t load your profile");
+        Profile p = auth_.profile();
+        std::string pic;
+        if (!p.picture_url.empty()) {
+            auto r = http::get(p.picture_url + (p.picture_url.find('?') == std::string::npos ? "?" : "&") +
+                               "w=208&h=208&format=png");
+            if (r.ok()) pic = r.body;
+            else LOGW("main", "Gamerpic download failed (%ld)", r.status);
+        }
+        set_busy("Loading your profile", "Finding your consoles");
+        Stream lister(auth_, sink_);
+        auto consoles = lister.list_consoles();
+        for (const auto &c : consoles)
             LOGI("main", "Console: %s (%s) %s", c.name.c_str(), c.type.c_str(), c.power_state.c_str());
-            set_busy("Connecting to " + c.name, "Starting the stream");
-            sp->start(c.server_id);
-            last_stats_ = std::chrono::steady_clock::now();
+
+        std::lock_guard<std::mutex> lock(m_);
+        if (cancel_) throw Stream::Cancelled();
+        home_.gamertag = p.gamertag;
+        home_.real_name = p.real_name;
+        home_.email = p.email;
+        home_.focus = 1;
+        set_consoles(consoles);
+        home_.confirm_sign_out = false;
+        last_refresh_ = std::chrono::steady_clock::now();
+        avatar_bytes_ = pic;
+        avatar_dirty_ = true;
+        screen_ = Screen::Home;
+    }
+
+    // Worker: start a session on console `c` -> Streaming.
+    void job_connect(const Console &c) {
+        auto stream = std::make_unique<Stream>(auth_, sink_);
+        Stream *sp = stream.get();
+        {
             std::lock_guard<std::mutex> lock(m_);
             if (cancel_) throw Stream::Cancelled();
-            screen_ = Screen::Streaming;
-        } catch (const Auth::Cancelled &) {
-            LOGI("main", "Sign-in cancelled");
-        } catch (const Stream::Cancelled &) {
-            LOGI("main", "Connection cancelled");
-        } catch (const std::exception &e) {
-            LOGE("main", "%s", e.what());
-            bool signed_in = auth_.has_refresh_token();
-            show_error(signed_in ? "Couldn\xE2\x80\x99t connect" : "Couldn\xE2\x80\x99t sign in", e.what(),
-                       "OK  Try again          BACK  Exit");
+            stream_ = std::move(stream);
+            busy_detail_ = "Starting the stream";
         }
-        if (quit_after_worker_) quit_ = true;
+        sp->start(c.server_id);
+        last_stats_ = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(m_);
+        if (cancel_) throw Stream::Cancelled();
+        screen_ = Screen::Streaming;
+    }
+
+    void watch_stream() {
+        if (!stream_->running()) {
+            auto why = stream_->end_reason();
+            LOGI("main", "Stream ended (%d)", static_cast<int>(why));
+            stop_stream();
+            show_error("The stream ended",
+                       why == Stream::EndReason::ConsoleDisconnected
+                           ? "Your Xbox ended the stream. This happens after a while with no controller input."
+                           : "The connection to your Xbox was lost.");
+            set_error_hint("OK  Reconnect          BACK  Back");
+            return;
+        }
+        if (sink_.take_keyframe_request()) stream_->request_keyframe();
+        if (sink_.failed()) {
+            stop_stream();
+            show_error("Couldn\xE2\x80\x99t start the video", "The TV\xE2\x80\x99s video decoder failed to open.");
+            return;
+        }
+        if (std::chrono::steady_clock::now() - last_stats_ > std::chrono::seconds(5)) {
+            log_stats(*stream_, sink_);
+            last_stats_ = std::chrono::steady_clock::now();
+        }
+    }
+
+    void draw(Screen screen, double t) {
+        // Worker finished a cancelled job, or the saved sign-in was rejected: decide where to go.
+        if (rejected_.exchange(false)) {
+            load_home();  // no token any more -> sign-in screen
+            return;
+        }
+        if (after_cancel_ && job_finished_) {
+            after_cancel_ = false;
+            finish_worker();
+            stop_stream();
+            std::lock_guard<std::mutex> lock(m_);
+            if (home_.gamertag.empty()) {
+                quit_ = true;  // cancelled before the start screen ever loaded
+                return;
+            }
+            screen_ = screen = Screen::Home;
+        }
+
+        if (screen == Screen::Streaming && menu_open_) {
+            screens::stream_menu(ui_, menu_focus_);
+            SDL_RenderPresent(ui_.renderer());
+            drew_transparent_ = false;
+            return;
+        }
+        if (screen == Screen::Streaming) {
+            // Transparent: the hardware video plane is underneath. Only needs drawing once.
+            if (!drew_transparent_) {
+                ui_.clear({0, 0, 0, 0});
+                SDL_RenderPresent(ui_.renderer());
+                drew_transparent_ = true;
+            }
+            return;
+        }
+        drew_transparent_ = false;
+        std::unique_lock<std::mutex> lock(m_);
+        if (avatar_dirty_) {
+            if (avatar_) SDL_DestroyTexture(avatar_);
+            avatar_ = avatar_bytes_.empty() ? nullptr : ui_.load_image(avatar_bytes_, true);
+            avatar_dirty_ = false;
+        }
+        switch (screen) {
+            case Screen::SignIn: {
+                screens::SignIn s = signin_;
+                s.seconds_left = std::max(
+                    0.0, std::chrono::duration<double>(code_deadline_ - std::chrono::steady_clock::now()).count());
+                lock.unlock();
+                screens::sign_in(ui_, s, t);
+                break;
+            }
+            case Screen::Busy: {
+                std::string title = busy_title_, detail = busy_detail_;
+                lock.unlock();
+                screens::busy(ui_, title, detail, t);
+                break;
+            }
+            case Screen::Home: {
+                screens::Home h = home_;
+                h.avatar = avatar_;
+                lock.unlock();
+                screens::home(ui_, h);
+                break;
+            }
+            case Screen::Error: {
+                std::string title = err_title_, msg = err_msg_, hint = err_hint_;
+                lock.unlock();
+                screens::error(ui_, title, msg, hint);
+                break;
+            }
+            case Screen::Streaming:
+                break;
+        }
+        SDL_RenderPresent(ui_.renderer());
+    }
+
+    void show_error(const std::string &title, const std::string &msg) {
+        std::lock_guard<std::mutex> lock(m_);
+        err_title_ = title;
+        err_msg_ = msg;
+        err_hint_ = kRetryHint;
+        screen_ = Screen::Error;
+    }
+
+    void set_error_hint(const std::string &hint) {
+        std::lock_guard<std::mutex> lock(m_);
+        err_hint_ = hint;
+    }
+
+    void set_failure_title(const std::string &title) {
+        std::lock_guard<std::mutex> lock(m_);
+        failure_title_ = title;
+    }
+
+    void set_busy(const std::string &title, const std::string &detail) {
+        std::lock_guard<std::mutex> lock(m_);
+        busy_title_ = title;
+        busy_detail_ = detail;
+        screen_ = Screen::Busy;
     }
 
     void finish_worker() {
@@ -459,6 +749,8 @@ private:
             s = std::move(stream_);
         }
         if (!s) return;
+        pad_buttons_ = 0;
+        menu_open_ = false;
         s->stop();
         sink_.close();
     }
@@ -467,15 +759,26 @@ private:
     Ss4sSink &sink_;
     ui::Ui &ui_;
     std::thread worker_;
+    std::atomic<bool> job_finished_{true};
     std::mutex m_;
-    Screen screen_ = Screen::Connecting;
+    Screen screen_ = Screen::Busy;
     screens::SignIn signin_;
+    screens::Home home_;
+    std::vector<Console> consoles_;
+    std::string avatar_bytes_;
+    bool avatar_dirty_ = false;
+    SDL_Texture *avatar_ = nullptr;
     std::chrono::steady_clock::time_point code_deadline_{};
     std::string busy_title_, busy_detail_, err_title_, err_msg_, err_hint_;
+    std::string failure_title_ = "Something went wrong";
+    std::function<void()> on_error_ok_, on_error_back_;
     std::unique_ptr<Stream> stream_;
-    std::atomic<bool> cancel_{false}, quit_{false}, quit_after_worker_{false};
+    std::atomic<bool> cancel_{false}, quit_{false}, after_cancel_{false}, rejected_{false};
     bool drew_transparent_ = false;
-    std::chrono::steady_clock::time_point last_stats_{};
+    std::chrono::steady_clock::time_point last_stats_{}, last_refresh_{};
+    uint16_t pad_buttons_ = 0;
+    bool menu_open_ = false;
+    int menu_focus_ = 0;
 };
 
 }  // namespace
@@ -516,8 +819,18 @@ int main(int argc, char *argv[]) {
         std::string home = getenv("HOME") ? getenv("HOME") : ".";
         Auth auth(home + "/conf/tokens.json");
         ui::Ui ui(ren, {"/usr/share/fonts", home + "/fonts"});
+        SDL_Texture *logo = nullptr;
+        if (FILE *f = fopen("logo.png", "rb")) {
+            std::string bytes;
+            char buf[16384];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, n);
+            fclose(f);
+            logo = ui.load_image(bytes, false);
+        }
+        screens::set_logo(logo);
         App app(auth, sink, ui);
-        app.start();
+        app.load_home();
         auto t0 = std::chrono::steady_clock::now();
         while (app.tick(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()))
             SDL_Delay(16);
