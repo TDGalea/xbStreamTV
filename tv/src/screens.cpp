@@ -19,7 +19,7 @@ void header(Ui &ui) {
         ui.rounded(kMargin, 64, 44, 44, 10, kGreen);
         ui.rounded(kMargin + 12, 76, 20, 20, 10, kBackground);
     }
-    ui.text("Xbox Stream", kMargin + 74, 62, 40, kText, Weight::Bold);
+    ui.text("xbStreamTV", kMargin + 74, 62, 40, kText, Weight::Bold);
 }
 
 // Hints at the bottom right, e.g. {{"OK", "Select"}, {"BACK", "Exit"}}.
@@ -222,7 +222,7 @@ void stream_menu(Ui &ui, int focus) {
     constexpr int w = 640, h = 520, x = (1920 - w) / 2, y = (1080 - h) / 2;
     ui.rounded(x, y, w, h, 24, {28, 28, 28, 240});
     if (g_logo) ui.image(g_logo, x + 40, y + 34, 64, 64);
-    ui.text("Xbox Stream", x + (g_logo ? 118 : 40), y + 42, 40, kText, Weight::Bold);
+    ui.text("xbStreamTV", x + (g_logo ? 118 : 40), y + 42, 40, kText, Weight::Bold);
     const char *items[] = {"Resume", "Disconnect", "Quit app"};
     for (int i = 0; i < 3; i++) button(ui, items[i], x + 60, y + 140 + i * 110, w - 120, 84, focus == i);
     footer_hints(ui, {{"OK", "Select"}, {"BACK", "Resume"}});

@@ -106,7 +106,7 @@ public:
             info.sampleRate = AudioDecoder::kSampleRate;
             info.numOfChannels = AudioDecoder::kChannels;
             info.samplesPerFrame = 960;
-            info.appName = "Xbox Stream";
+            info.appName = "xbStreamTV";
             info.streamName = "Xbox";
             int rc = SS4S_PlayerAudioOpen(player_, &info);
             LOGI("audio", "Audio open PCM 48k stereo -> %d", rc);
@@ -884,7 +884,7 @@ private:
 
 int main(int argc, char *argv[]) {
     app_setup();
-    LOGI("main", "Xbox Stream starting; APPID=%s HOME=%s", getenv("APPID") ? getenv("APPID") : "-",
+    LOGI("main", "xbStreamTV starting; APPID=%s HOME=%s", getenv("APPID") ? getenv("APPID") : "-",
          getenv("HOME") ? getenv("HOME") : "-");
     if (argc > 1) LOGI("main", "Launch params: %s", argv[1]);
 
@@ -905,7 +905,7 @@ int main(int argc, char *argv[]) {
         LOGE("main", "SS4S_Init failed");
         return 1;
     }
-    SDL_Window *win = SDL_CreateWindow("Xbox Stream", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1920,
+    SDL_Window *win = SDL_CreateWindow("xbStreamTV", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1920,
                                        1080, SDL_WINDOW_FULLSCREEN);
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     SDL_RenderSetLogicalSize(ren, 1920, 1080);

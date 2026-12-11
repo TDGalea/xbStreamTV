@@ -4,10 +4,11 @@
     "vendor": "TDGalea",
     "type": "native",
     "main": "bin/decode_test",
-    "title": "Xbox Stream",
+    "title": "xbStreamTV",
     "icon": "icon.png",
     "largeIcon": "icon_large.png",
-    "iconColor": "#107c10",
+    "iconColor": "#101010",
     "appDescription": "Xbox local streaming client",
-    "supportTouchMode": "none"
+    "supportTouchMode": "none",
+    "splashBackground": "splash.png"
 }
