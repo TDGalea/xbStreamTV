@@ -335,6 +335,18 @@ void Stream::send_text(const std::shared_ptr<rtc::DataChannel> &dc, const std::s
     else LOGW("stream", "Channel %s not open, dropped send", dc ? dc->label().c_str() : "?");
 }
 
+static int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+int Stream::idle_kick_seconds() const {
+    int64_t at = idle_kick_at_ms_;
+    if (!at) return 0;
+    int64_t left = (at - steady_ms() + 999) / 1000;
+    return left > 0 ? static_cast<int>(left) : 0;
+}
+
 void Stream::on_message_channel(const std::string &msg) {
     json data = json::parse(msg, nullptr, false);
     if (!data.is_object()) return;
@@ -346,6 +358,16 @@ void Stream::on_message_channel(const std::string &msg) {
         std::string content = data.contains("content") ? (data["content"].is_string() ? data["content"].get<std::string>()
                                                                                        : data["content"].dump())
                                                        : "";
+        json reason = json::parse(content, nullptr, false);
+        if (reason.is_object() && reason.value("reason", "").rfind("WarningFor", 0) == 0) {
+            // Not a disconnect: a heads-up that it will kick us after secondsUntilKick without input.
+            int secs = reason.value("secondsUntilKick", 120);
+            LOGI("message", "Console warning: %s", content.c_str());
+            idle_kick_at_ms_ = steady_ms() + secs * 1000LL;
+            send_text(message_, json{{"type", "TransactionComplete"}, {"content", "\"\""},
+                                     {"id", data.value("id", "")}, {"cv", ""}}.dump());
+            return;
+        }
         LOGW("message", "Console disconnect: %s", content.c_str());
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -399,6 +421,7 @@ void Stream::queue_frame_metadata(uint32_t rtp_ts) {
 
 void Stream::send_gamepad(uint16_t buttons) {
     if (!input_ || !input_->isOpen() || !handshake_done_) return;
+    if (buttons) idle_kick_at_ms_ = 0;  // input answers the idle warning
     // Gamepad report (type 2): u8 count, then per pad: u8 index, u16 buttons, 4 x i16 sticks,
     // 2 x u16 triggers, u32 physicality, u32 virtual physicality.
     rtc::binary b = input_header(2, 14 + 1 + 23);

@@ -217,6 +217,17 @@ void settings(Ui &ui, const std::vector<SettingRow> &rows, int focus) {
     footer_hints(ui, {{"\xE2\x80\xB9 \xE2\x80\xBA", "Change"}, {"BACK", "Save"}});
 }
 
+void idle_warning(Ui &ui, int seconds) {
+    ui.clear({0, 0, 0, 0});
+    constexpr int w = 1000, h = 130, x = (1920 - w) / 2, y = 60;
+    ui.rounded(x, y, w, h, 24, {28, 28, 28, 235});
+    ui.text("Still there?", 960, y + 18, 40, kText, Weight::Bold, Align::Center);
+    char line[96];
+    snprintf(line, sizeof line, "Your Xbox will end the stream in %d:%02d. Press any button to stay.", seconds / 60,
+             seconds % 60);
+    ui.text(line, 960, y + 76, 30, kDim, Weight::Light, Align::Center);
+}
+
 void stream_menu(Ui &ui, int focus) {
     ui.clear({0, 0, 0, 0});
     ui.fill(0, 0, 1920, 1080, {0, 0, 0, 150});

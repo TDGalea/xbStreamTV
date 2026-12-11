@@ -50,6 +50,8 @@ struct SettingRow {
 void settings(ui::Ui &ui, const std::vector<SettingRow> &rows, int focus);
 
 // In-stream menu drawn over the video (transparent elsewhere). focus: 0 Resume, 1 Disconnect, 2 Quit.
+// Banner over the video after the console's idle warning.
+void idle_warning(ui::Ui &ui, int seconds);
 void stream_menu(ui::Ui &ui, int focus);
 
 // Progress screen: spinner, title and detail line (e.g. "Connecting to <console>").

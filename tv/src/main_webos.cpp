@@ -857,10 +857,22 @@ private:
             screens::stream_menu(ui_, menu_focus_);
             SDL_RenderPresent(ui_.renderer());
             drew_transparent_ = false;
+            drew_idle_ = 0;
             return;
         }
         if (screen == Screen::Streaming) {
             // Transparent: the hardware video plane is underneath. Only needs drawing once.
+            int idle = stream_ ? stream_->idle_kick_seconds() : 0;
+            if (idle) {
+                if (idle != drew_idle_) {
+                    screens::idle_warning(ui_, idle);
+                    SDL_RenderPresent(ui_.renderer());
+                    drew_idle_ = idle;
+                    drew_transparent_ = false;
+                }
+                return;
+            }
+            drew_idle_ = 0;
             if (!drew_transparent_) {
                 ui_.clear({0, 0, 0, 0});
                 SDL_RenderPresent(ui_.renderer());
@@ -976,6 +988,7 @@ private:
     std::unique_ptr<Stream> stream_;
     std::atomic<bool> cancel_{false}, quit_{false}, after_cancel_{false}, rejected_{false};
     bool drew_transparent_ = false;
+    int drew_idle_ = 0;  // seconds shown on the idle banner, 0 = none
     std::chrono::steady_clock::time_point last_stats_{}, last_refresh_{};
     std::string settings_path_;
     Settings settings_;

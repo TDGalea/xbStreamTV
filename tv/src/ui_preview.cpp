@@ -61,6 +61,7 @@ int main(int argc, char *argv[]) {
                             "did not respond in time. Make sure it is on and connected to the internet.\"}",
                             "OK  Try again      BACK  Exit");
          }},
+        {"idle", [&] { screens::idle_warning(ui, 117); }},
         {"ended", [&] {
              screens::error(ui, "The stream ended",
                             "Your Xbox ended the stream.\n\nReason given: another device started streaming from "

@@ -75,6 +75,9 @@ public:
     enum class EndReason { None, ConsoleDisconnected, ConnectionLost };
     EndReason end_reason() const { return end_reason_; }
     // What the console said when it ended the stream (raw content of its disconnect message), if anything.
+    // Seconds left after the console's idle warning (WarningForBeingIdle), or 0 if none is pending.
+    // Any input clears it.
+    int idle_kick_seconds() const;
     std::string end_detail() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return end_detail_;
@@ -117,6 +120,7 @@ private:
     std::atomic<bool> running_{false}, ended_{false}, cancelled_{false};
     std::atomic<uint32_t> input_seq_{1};
     std::string end_detail_;
+    std::atomic<int64_t> idle_kick_at_ms_{0};  // steady-clock ms; 0 = no warning
     // Video frame metadata echoed back on the input channel (report type 1), as the browser player
     // does per rendered frame; the console appears to treat its absence as an idle client.
     struct FrameMeta { uint32_t rtp_ts, arrival_ms; };
