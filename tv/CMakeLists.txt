@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(xboxstream C CXX)
+project(xbstreamtv C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -54,8 +54,8 @@ function(xs_add_ui sdl_target)
 endfunction()
 
 if (NOT XS_TARGET_WEBOS)
-    add_executable(xboxstream src/main_host.cpp)
-    target_link_libraries(xboxstream PRIVATE xs_core)
+    add_executable(xbstreamtv src/main_host.cpp)
+    target_link_libraries(xbstreamtv PRIVATE xs_core)
 
     # Renders the screens to BMP files with SDL's software renderer.
     find_package(SDL2 REQUIRED)
@@ -94,9 +94,9 @@ target_link_libraries(decode_test PRIVATE ss4s SDL2)
 target_link_options(decode_test PRIVATE -Wl,--disable-new-dtags)
 
 # The TV streaming app.
-add_executable(xboxstream src/main_webos.cpp)
-target_link_libraries(xboxstream PRIVATE xs_core xs_ui ss4s SDL2 ${CMAKE_DL_LIBS})
+add_executable(xbstreamtv src/main_webos.cpp)
+target_link_libraries(xbstreamtv PRIVATE xs_core xs_ui ss4s SDL2 ${CMAKE_DL_LIBS})
 # The output modules are loaded at runtime (by webOS version); build the ones we ship.
-add_dependencies(xboxstream ss4s-module-ndl-webos4 ss4s-module-ndl-webos5)
+add_dependencies(xbstreamtv ss4s-module-ndl-webos4 ss4s-module-ndl-webos5)
 # Static C++ runtime: the TV's libstdc++ is from GCC 6, we build with GCC 16.
-target_link_options(xboxstream PRIVATE -Wl,--disable-new-dtags -static-libstdc++ -static-libgcc)
+target_link_options(xbstreamtv PRIVATE -Wl,--disable-new-dtags -static-libstdc++ -static-libgcc)

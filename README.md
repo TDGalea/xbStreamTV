@@ -18,7 +18,7 @@ working during a stream.
 - [x] **TV video path** — `tv/src/decode_test.c` runs as an installed webOS app, opens a
   fullscreen SDL window and plays 1080p60 H.264 through the hardware decoder (SS4S `ndl-webos4`).
 - [x] **Native client** — `tv/src/` (C++17, libdatachannel, libcurl). The same streaming core
-  builds for the desktop (`xboxstream stream` writes H.264 to a file) and the TV, where the
+  builds for the desktop (`xbstreamtv stream` writes H.264 to a file) and the TV, where the
   app streams 1080p60 from the console to the hardware decoder.
 - [x] **Audio** — Opus decoded to 48 kHz PCM (libopus, with loss concealment) and played through
   NDL; packet loss on video is recovered with NACK/RTX.
@@ -44,10 +44,10 @@ tools/fetch-deps.sh                     # libdatachannel, SS4S, Opus, webOS SDL2
 tools/build-deps.sh                     # libdatachannel (host + TV), static libopus (TV)
 TC=~/toolchains/arm-webos-linux-gnueabi_sdk-buildroot
 cmake -S tv -B build/tv-webos -G Ninja -DCMAKE_TOOLCHAIN_FILE=$TC/share/buildroot/toolchainfile.cmake -DCMAKE_BUILD_TYPE=Release
-cmake --build build/tv-webos --target xboxstream
-tools/stage-app.sh 0.2.0 xboxstream                                 # -> build/stage
+cmake --build build/tv-webos --target xbstreamtv
+tools/stage-app.sh 0.2.0 xbstreamtv                                 # -> build/stage
 tools/make-ipk.sh build/stage build                                 # -> build/*.ipk
-tools/tv-install.sh build/com.tdgalea.xboxstream_0.2.0_arm.ipk      # needs `ssh tv`
+tools/tv-install.sh build/com.tdgalea.xbstreamtv_0.2.0_arm.ipk      # needs `ssh tv`
 ```
 
 webOS notes learned the hard way:

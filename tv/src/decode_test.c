@@ -104,7 +104,7 @@ static void app_setup(const char *argv0) {
         if (slash) { *slash = '\0'; if (chdir(exe) != 0) perror("chdir"); }
     }
     if (getenv("APPID")) {                                /* launched as an app: log to a file */
-        freopen("/tmp/xboxstream.log", "w", stderr);
+        freopen("/tmp/xbstreamtv.log", "w", stderr);
         setvbuf(stderr, NULL, _IOLBF, 0);
         LOG("APPID=%s exe=%s", getenv("APPID"), argv0);
     }

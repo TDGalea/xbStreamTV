@@ -1,7 +1,7 @@
 // Desktop (VM) front end for protocol testing: writes the H.264 stream to a file.
-//   xboxstream login                      device-code sign-in
-//   xboxstream consoles                   list consoles
-//   xboxstream stream [-s secs] [-o out.h264] [-c serverId] [-v]
+//   xbstreamtv login                      device-code sign-in
+//   xbstreamtv consoles                   list consoles
+//   xbstreamtv stream [-s secs] [-o out.h264] [-c serverId] [-v]
 // Tokens: $XS_TOKENS or ~/.config/tv-xbox/tokens.json (same format as poc/xbox_auth.py).
 #include <csignal>
 #include <cstdio>

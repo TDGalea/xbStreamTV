@@ -1,7 +1,7 @@
 // webOS (TV) app: fullscreen SDL window, Xbox stream decoded by the TV's hardware via SS4S/NDL.
-// Launched by webOS as bin/xboxstream (appinfo "main") with launch-parameter JSON in argv[1].
+// Launched by webOS as bin/xbstreamtv (appinfo "main") with launch-parameter JSON in argv[1].
 // Tokens: $HOME/conf/tokens.json ($HOME is the app's directory, as Moonlight uses).
-// Log: /tmp/xboxstream.log. Screens: sign-in (if needed) -> connecting -> stream; errors offer a retry.
+// Log: /tmp/xbstreamtv.log. Screens: sign-in (if needed) -> connecting -> stream; errors offer a retry.
 #include <dlfcn.h>
 #include <unistd.h>
 
@@ -52,12 +52,12 @@ void app_setup() {
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n > 0) {
         exe[n] = '\0';
-        for (int i = 0; i < 2; i++)  // strip /bin/xboxstream
+        for (int i = 0; i < 2; i++)  // strip /bin/xbstreamtv
             if (char *slash = strrchr(exe, '/')) *slash = '\0';
         if (chdir(exe) != 0) perror("chdir");
     }
     if (getenv("APPID")) {
-        if (!freopen("/tmp/xboxstream.log", "w", stderr)) perror("freopen");
+        if (!freopen("/tmp/xbstreamtv.log", "w", stderr)) perror("freopen");
         setvbuf(stderr, nullptr, _IOLBF, 0);
     }
     if (!getenv("EGL_PLATFORM")) setenv("EGL_PLATFORM", "wayland", 0);
