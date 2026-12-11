@@ -10,6 +10,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 version=$1; shift
 program=$1; shift
 
+tc=${WEBOS_TOOLCHAIN:-$HOME/toolchains/arm-webos-linux-gnueabi_sdk-buildroot}
 build=$here/build/tv-webos
 stage=$here/build/stage
 
@@ -33,7 +34,7 @@ PY
 
 # Programs
 cp "$build/$program" "$stage/bin/"
-"$HOME/toolchains/arm-webos-linux-gnueabi_sdk-buildroot/bin/arm-webos-linux-gnueabi-strip" "$stage/bin/$program"
+"$tc/bin/arm-webos-linux-gnueabi-strip" "$stage/bin/$program"
 
 # SS4S video/audio output modules; SS4S picks one by webOS version (os_version in the ini).
 # Only modules we ship may be listed, or SS4S can pick one that isn't there.
@@ -56,7 +57,7 @@ cp -L "$here/third_party/sdl2-webos/lib/libSDL2-2.0.so.0" "$stage/lib/"
 
 # libcurl 8 + OpenSSL 3 for HTTPS (the TV only has LG's libcurl.so.5 and OpenSSL 1.0);
 # libdatachannel links the same shared OpenSSL so there is a single copy in the process.
-sysroot=$HOME/toolchains/arm-webos-linux-gnueabi_sdk-buildroot/arm-webos-linux-gnueabi/sysroot
+sysroot=$tc/arm-webos-linux-gnueabi/sysroot
 for lib in libcurl.so.4 libssl.so.3 libcrypto.so.3; do
     cp -L "$sysroot/usr/lib/$lib" "$stage/lib/"
 done
