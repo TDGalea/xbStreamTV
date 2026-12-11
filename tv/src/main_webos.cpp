@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -233,23 +234,52 @@ std::string pick_output_module() {
     return order[0];
 }
 
+// Local offset from UTC, from the TV's zone (/etc/localtime).
+int tz_offset_minutes() {
+    time_t now = time(nullptr);
+    tm t{};
+    localtime_r(&now, &t);
+    return static_cast<int>(t.tm_gmtoff / 60);
+}
+
+// The TV's UI language as a BCP-47 tag, read from the system settings file; en-US if unknown.
+std::string system_locale() {
+    for (const char *path : {"/var/luna/preferences/localeInfo", "/var/run/localeInfo"}) {
+        std::ifstream f(path);
+        if (!f) continue;
+        try {
+            json j = json::parse(f);
+            const json *li = j.contains("localeInfo") ? &j["localeInfo"] : &j;
+            std::string ui = li->at("locales").value("UI", "");
+            if (!ui.empty()) return ui;
+        } catch (...) {}
+    }
+    if (const char *lang = getenv("LANG")) {
+        std::string l = lang;
+        l = l.substr(0, l.find('.'));
+        std::replace(l.begin(), l.end(), '_', '-');
+        if (l.size() >= 2 && l != "C" && l != "POSIX") return l;
+    }
+    return "en-US";
+}
+
 void log_stats(Stream &stream, Ss4sSink &sink) {
     const auto &s = stream.stats();
-    LOGI("stats", "received %llu frames (%llu key), decoded-fed %llu, feed errors %llu, audio %llu",
+    LOGD("stats", "received %llu frames (%llu key), decoded-fed %llu, feed errors %llu, audio %llu",
          (unsigned long long) s.video_frames, (unsigned long long) s.keyframes, (unsigned long long) sink.fed(),
          (unsigned long long) sink.errors(), (unsigned long long) s.audio_packets);
-    LOGI("stats", "audio: %llu samples decoded, %llu concealed, %llu decode errors, %llu feed errors",
+    LOGD("stats", "audio: %llu samples decoded, %llu concealed, %llu decode errors, %llu feed errors",
          (unsigned long long) sink.audio().decoded(), (unsigned long long) sink.audio().concealed(),
          (unsigned long long) sink.audio().errors(), (unsigned long long) sink.audio_feed_errors());
     unsigned int ndl_remain = 0;
     int ndl_rc = ndl_audio_buffered(&ndl_remain);
     auto range = sink.take_buffer_range();
-    LOGI("stats", "audio buffer now %.0f ms (rc=%d), range %.0f-%.0f ms over last 5 s; "
+    LOGD("stats", "audio buffer now %.0f ms (rc=%d), range %.0f-%.0f ms over last 5 s; "
                   "feed rate %.1f samples/s; dropped %.0f ms in total",
          ndl_remain / 192.0, ndl_rc, range.first == ~0u ? 0 : range.first / 192.0, range.second / 192.0,
          sink.audio_feed_rate(), sink.audio_dropped() / 48.0);
     if (auto r = stream.recovery_stats())
-        LOGI("stats", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, %llu nacks, "
+        LOGD("stats", "rtp: %llu packets, %llu missing, %llu recovered (%llu rtx), %llu lost, %llu nacks, "
                       "%llu keyframe requests",
              (unsigned long long) r->packets, (unsigned long long) r->missing, (unsigned long long) r->recovered,
              (unsigned long long) r->rtx, (unsigned long long) r->lost, (unsigned long long) r->nacks,
@@ -551,7 +581,7 @@ private:
     void set_pad(uint16_t buttons) {
         if (buttons == pad_buttons_) return;
         pad_buttons_ = buttons;
-        LOGI("input", "gamepad buttons 0x%04x", buttons);
+        LOGD("input", "gamepad buttons 0x%04x", buttons);
         if (stream_) stream_->send_gamepad(buttons);
     }
 
@@ -732,6 +762,9 @@ private:
     void job_connect(const Console &c) {
         StreamOptions opts;
         opts.max_kbps = Settings::kBitrates[settings_.bitrate];
+        opts.locale = system_locale();
+        opts.tz_offset_minutes = tz_offset_minutes();
+        LOGI("main", "Session locale %s, UTC offset %d min", opts.locale.c_str(), opts.tz_offset_minutes);
         sink_.set_audio_target_ms(Settings::kAudio[settings_.audio]);
         auto stream = std::make_unique<Stream>(auth_, sink_, opts);
         Stream *sp = stream.get();
@@ -928,6 +961,8 @@ private:
 
 int main(int argc, char *argv[]) {
     app_setup();
+    // Verbose logging: XS_DEBUG=1, or create conf/debug in the app folder.
+    if (getenv("XS_DEBUG") || access("conf/debug", F_OK) == 0) log_debug_enabled() = true;
     LOGI("main", "xbStreamTV starting; APPID=%s HOME=%s", getenv("APPID") ? getenv("APPID") : "-",
          getenv("HOME") ? getenv("HOME") : "-");
     if (argc > 1) LOGI("main", "Launch params: %s", argv[1]);

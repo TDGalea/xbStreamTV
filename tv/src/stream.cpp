@@ -141,8 +141,8 @@ std::vector<Console> Stream::list_consoles() {
 void Stream::start(const std::string &server_id) {
     json body = {{"titleId", ""}, {"systemUpdateGroup", ""}, {"clientSessionId", ""},
                  {"settings", {{"nanoVersion", "V3;WebrtcTransport.dll"}, {"enableTextToSpeech", false},
-                               {"highContrast", 0}, {"locale", "en-GB"}, {"useIceConnection", false},
-                               {"timezoneOffsetMinutes", 0}, {"sdkType", "web"}, {"osName", options_.os_name}}},
+                               {"highContrast", 0}, {"locale", options_.locale}, {"useIceConnection", false},
+                               {"timezoneOffsetMinutes", options_.tz_offset_minutes}, {"sdkType", "web"}, {"osName", options_.os_name}}},
                  {"serverId", server_id}, {"fallbackRegionNames", json::array()}};
     Response r = api("POST", "v5/sessions/home/play", body, {{"X-MS-Device-Info", device_info().dump()}});
     if (!r.ok()) throw std::runtime_error("Session start failed (" + std::to_string(r.status) + "): " + r.body);
@@ -156,6 +156,22 @@ void Stream::start(const std::string &server_id) {
     negotiate();
     check_cancel();
     background_ = std::thread([this] { background_loop(); });
+}
+
+// Turn a Failed session state into something a person can act on.
+static std::string describe_failure(const json &j, const std::string &raw) {
+    std::string code, message;
+    if (j.is_object() && j.contains("errorDetails") && j["errorDetails"].is_object()) {
+        const json &d = j["errorDetails"];
+        if (d.contains("code") && d["code"].is_string()) code = d["code"];
+        if (d.contains("message") && d["message"].is_string()) message = d["message"];
+    }
+    LOGW("stream", "Session failed: %s", raw.c_str());
+    std::string text = "The console refused the stream. It may already be streaming to another device, "
+                       "or Remote features may be turned off in its settings.";
+    if (!code.empty() || !message.empty())
+        text += "\n\n(" + code + (code.empty() || message.empty() ? "" : ": ") + message + ")";
+    return text;
 }
 
 void Stream::wait_provisioned() {
@@ -177,7 +193,7 @@ void Stream::wait_provisioned() {
         } else if (state == "Provisioned") {
             return;
         } else if (state == "Failed" || r.status >= 400) {
-            throw std::runtime_error("Session failed: " + r.body);
+            throw std::runtime_error(describe_failure(j, r.body));
         }
         std::this_thread::sleep_for(1s);
     }

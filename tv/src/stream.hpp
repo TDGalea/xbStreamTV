@@ -50,6 +50,8 @@ struct StreamOptions {
     std::string os_name = "windows";  // device type reported to the console (affects resolution)
     unsigned max_kbps = 0;            // video bitrate cap sent as REMB; 0 = no cap
     int width = 1920, height = 1080;  // display size reported to the console
+    std::string locale = "en-US";     // UI language hint for the console
+    int tz_offset_minutes = 0;        // local time offset from UTC
 };
 
 class Stream {
