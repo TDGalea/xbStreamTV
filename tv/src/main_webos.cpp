@@ -263,6 +263,34 @@ std::string system_locale() {
     return "en-US";
 }
 
+// Short readable form of the console's disconnect message content (JSON fields flattened).
+std::string disconnect_detail(const std::string &raw) {
+    if (raw.empty() || raw == "\"\"" || raw == "{}") return "";
+    json j = json::parse(raw, nullptr, false);
+    if (j.is_object() && j.contains("reason") && j["reason"].is_string()) {
+        // Reasons seen so far; anything else is shown as the console sent it.
+        static const std::pair<const char *, const char *> known[] = {
+            {"KickByNewSession", "another device started streaming from this Xbox."},
+            {"KickForNoClientConnection", "the Xbox stopped hearing from this TV."},
+            {"KickForStopCommand", "the stream was stopped."},
+        };
+        std::string code = j["reason"];
+        for (const auto &[k, text] : known)
+            if (code == k) return std::string(text) + " (" + code + ")";
+    }
+    std::string out;
+    if (j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (!out.empty()) out += ", ";
+            out += it.key() + " " + (it->is_string() ? it->get<std::string>() : it->dump());
+        }
+    } else {
+        out = raw;
+    }
+    if (out.size() > 160) out = out.substr(0, 157) + "...";
+    return out;
+}
+
 void log_stats(Stream &stream, Ss4sSink &sink) {
     const auto &s = stream.stats();
     LOGD("stats", "received %llu frames (%llu key), decoded-fed %llu, feed errors %llu, audio %llu",
@@ -786,10 +814,12 @@ private:
             auto why = stream_->end_reason();
             LOGI("main", "Stream ended (%d)", static_cast<int>(why));
             stop_stream();
-            show_error("The stream ended",
-                       why == Stream::EndReason::ConsoleDisconnected
-                           ? "Your Xbox ended the stream. This happens after a while with no controller input."
-                           : "The connection to your Xbox was lost.");
+            std::string text = why == Stream::EndReason::ConsoleDisconnected
+                                   ? "Your Xbox ended the stream."
+                                   : "The connection to your Xbox was lost.";
+            std::string detail = disconnect_detail(stream_->end_detail());
+            if (!detail.empty()) text += "\n\nReason given: " + detail;
+            show_error("The stream ended", text);
             set_error_hint("OK  Reconnect          BACK  Back");
             return;
         }

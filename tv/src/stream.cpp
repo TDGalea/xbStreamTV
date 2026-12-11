@@ -255,6 +255,7 @@ void Stream::setup_peer() {
         stats_.video_bytes += data.size();
         if (key) stats_.keyframes++;
         sink_.video_frame(data.data(), data.size(), key, info.timestamp);
+        queue_frame_metadata(info.timestamp);
     });
 
     auto make_channel = [this](const char *label, const char *protocol) {
@@ -342,6 +343,14 @@ void Stream::on_message_channel(const std::string &msg) {
     if (type == "HandshakeAck") {
         after_handshake();
     } else if (type == "TransactionStart" && target.find("serverInitiatedDisconnect") != std::string::npos) {
+        std::string content = data.contains("content") ? (data["content"].is_string() ? data["content"].get<std::string>()
+                                                                                       : data["content"].dump())
+                                                       : "";
+        LOGW("message", "Console disconnect: %s", content.c_str());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            end_detail_ = content;
+        }
         send_text(message_, json{{"type", "TransactionComplete"}, {"content", "\"\""},
                                  {"id", data.value("id", "")}, {"cv", ""}}.dump());
         end(EndReason::ConsoleDisconnected);
@@ -358,6 +367,34 @@ rtc::binary Stream::input_header(uint16_t report_type, size_t total) {
     memcpy(b.data() + 2, &seq, 4);
     memcpy(b.data() + 6, &ts, 8);
     return b;
+}
+
+static uint32_t now_ms32() {
+    return static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void Stream::queue_frame_metadata(uint32_t rtp_ts) {
+    std::vector<FrameMeta> batch;
+    {
+        std::lock_guard<std::mutex> lock(meta_mutex_);
+        frame_meta_.push_back({rtp_ts, now_ms32()});
+        if (frame_meta_.size() < 6) return;  // batch ~100 ms at 60 fps, as the browser player's queue does
+        batch.swap(frame_meta_);
+    }
+    if (!input_ || !input_->isOpen() || !handshake_done_) return;
+    // Metadata report (type 1): u8 count, then per frame 7 x u32: server data key (RTP timestamp),
+    // first packet arrival, submitted, decoded, rendered, packet time, now (all ms).
+    rtc::binary b = input_header(1, 14 + 1 + 28 * batch.size());
+    b[14] = std::byte(batch.size());
+    size_t off = 15;
+    uint32_t now = now_ms32();
+    for (const auto &f : batch) {
+        uint32_t v[7] = {f.rtp_ts, f.arrival_ms, f.arrival_ms, now, now, now, now};
+        memcpy(b.data() + off, v, sizeof v);
+        off += sizeof v;
+    }
+    input_->send(b);
 }
 
 void Stream::send_gamepad(uint16_t buttons) {

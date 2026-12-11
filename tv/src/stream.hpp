@@ -74,6 +74,11 @@ public:
 
     enum class EndReason { None, ConsoleDisconnected, ConnectionLost };
     EndReason end_reason() const { return end_reason_; }
+    // What the console said when it ended the stream (raw content of its disconnect message), if anything.
+    std::string end_detail() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return end_detail_;
+    }
 
     bool running() const { return running_ && !ended_; }
     void request_keyframe();
@@ -104,13 +109,20 @@ private:
     std::shared_ptr<rtc::Track> audio_, video_;
     std::shared_ptr<rtc::DataChannel> chat_, control_, input_, message_;
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cv_;
     bool gathering_done_ = false;
     std::atomic<bool> handshake_done_{false}, keyframe_wanted_{false};
     std::shared_ptr<RtpRecovery> recovery_;
     std::atomic<bool> running_{false}, ended_{false}, cancelled_{false};
     std::atomic<uint32_t> input_seq_{1};
+    std::string end_detail_;
+    // Video frame metadata echoed back on the input channel (report type 1), as the browser player
+    // does per rendered frame; the console appears to treat its absence as an idle client.
+    struct FrameMeta { uint32_t rtp_ts, arrival_ms; };
+    std::vector<FrameMeta> frame_meta_;
+    std::mutex meta_mutex_;
+    void queue_frame_metadata(uint32_t rtp_ts);
     StreamOptions options_;
     void send_bitrate_cap();
     nlohmann::json device_info() const;
