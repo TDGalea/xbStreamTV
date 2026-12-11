@@ -150,6 +150,7 @@ void home(Ui &ui, const Home &h) {
     fit_text(ui, h.gamertag, mid, cy + 320, 52, 32, cw - 60, kText, Weight::Bold, Align::Center);
     if (!h.real_name.empty()) fit_text(ui, h.real_name, mid, cy + 400, 36, 26, cw - 60, kText, Weight::Regular, Align::Center);
     if (!h.email.empty()) fit_text(ui, h.email, mid, cy + 452, 30, 22, cw - 60, kDim, Weight::Light, Align::Center);
+    button(ui, "Settings", cx + 70, cy + ch - 230, cw - 140, 80, h.focus == -1 && !h.confirm_sign_out);
     button(ui, "Sign out", cx + 70, cy + ch - 130, cw - 140, 80, h.focus == 0 && !h.confirm_sign_out);
 
     // Consoles.
@@ -180,7 +181,7 @@ void home(Ui &ui, const Home &h) {
         ui.text(state, mx, y + 290, 28, sc, Weight::Regular, Align::Center);
     }
 
-    footer_hints(ui, {{"OK", h.focus == 0 ? "Sign out" : "Stream"}, {"BACK", "Exit"}});
+    footer_hints(ui, {{"OK", h.focus == 0 ? "Sign out" : h.focus < 0 ? "Settings" : "Stream"}, {"BACK", "Exit"}});
 
     if (h.confirm_sign_out) {
         ui.fill(0, 0, 1920, 1080, {0, 0, 0, 190});
@@ -191,6 +192,28 @@ void home(Ui &ui, const Home &h) {
         button(ui, "Sign out", dx + 90, dy + 250, 340, 84, h.dialog_focus == 0);
         button(ui, "Cancel", dx + dw - 90 - 340, dy + 250, 340, 84, h.dialog_focus == 1);
     }
+}
+
+void settings(Ui &ui, const std::vector<SettingRow> &rows, int focus) {
+    ui.clear(kBackground);
+    header(ui);
+    ui.text("Settings", kMargin, 190, 68, kText);
+    constexpr int w = 1920 - 2 * kMargin, h = 150;
+    for (size_t i = 0; i < rows.size(); i++) {
+        int y = 330 + static_cast<int>(i) * (h + 30);
+        bool f = static_cast<int>(i) == focus;
+        if (f) ui.focus_ring(kMargin, y, w, h, 18, 5, kWhite);
+        ui.rounded(kMargin, y, w, h, 18, f ? kPanelHi : kPanel);
+        ui.text(rows[i].label, kMargin + 40, y + 26, 40, kText);
+        ui.text(rows[i].help, kMargin + 40, y + 86, 28, kDim, Weight::Light);
+        // value with arrows: <  value  >
+        int vx = kMargin + w - 40;
+        Color arrow = f ? kText : Color{90, 90, 90};
+        vx -= ui.text("\xE2\x80\xBA", vx, y + 38, 52, arrow, Weight::Regular, Align::Right) + 24;
+        vx -= ui.text(rows[i].value, vx, y + 44, 40, kText, Weight::Bold, Align::Right) + 24;
+        ui.text("\xE2\x80\xB9", vx, y + 38, 52, arrow, Weight::Regular, Align::Right);
+    }
+    footer_hints(ui, {{"\xE2\x80\xB9 \xE2\x80\xBA", "Change"}, {"BACK", "Save"}});
 }
 
 void stream_menu(Ui &ui, int focus) {

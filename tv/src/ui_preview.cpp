@@ -48,6 +48,10 @@ int main(int argc, char *argv[]) {
         {"home-signout", [&] { auto h = home; h.focus = 0; screens::home(ui, h); }},
         {"home-confirm", [&] { auto h = home; h.focus = 0; h.confirm_sign_out = true; screens::home(ui, h); }},
         {"home-empty", [&] { auto h = home; h.consoles.clear(); h.avatar = nullptr; screens::home(ui, h); }},
+        {"settings", [&] {
+             screens::settings(ui, {{"Maximum bitrate", "Auto", "Lower it if the picture stutters or breaks up on WiFi. Auto is about 13 Mbit/s."},
+                                    {"Audio buffer", "40 ms", "Raise it if you hear crackles; lower means less audio delay."}}, 0);
+         }},
         {"signin", [&] { screens::sign_in(ui, {"https://www.microsoft.com/link", "ABCD1234", 872, ""}, 0.3); }},
         {"signin-wait", [&] { screens::sign_in(ui, {"", "", 0, ""}, 0.3); }},
         {"connecting", [&] { screens::busy(ui, "Connecting to your Xbox", "Starting the stream", 0.5); }},

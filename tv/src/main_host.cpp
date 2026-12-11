@@ -117,7 +117,11 @@ int main(int argc, char *argv[]) {
         } null_sink;
         if (cmd == "stream") file = std::make_unique<FileSink>(out, out.substr(0, out.rfind('.')) + ".wav");
         MediaSink &sink = file ? static_cast<MediaSink &>(*file) : null_sink;
-        Stream stream(auth, sink);
+        StreamOptions opts;  // test switches: XS_OSNAME, XS_MAX_KBPS
+        if (const char *v = getenv("XS_OSNAME")) opts.os_name = v;
+        if (const char *v = getenv("XS_RES")) sscanf(v, "%dx%d", &opts.width, &opts.height);
+        if (const char *v = getenv("XS_MAX_KBPS")) opts.max_kbps = static_cast<unsigned>(atoi(v));
+        Stream stream(auth, sink, opts);
         auto consoles = stream.list_consoles();
         for (const auto &c : consoles)
             LOGI("main", "Console: %s (%s) %s %s", c.name.c_str(), c.type.c_str(), c.server_id.c_str(),

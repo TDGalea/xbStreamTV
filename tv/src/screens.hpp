@@ -35,12 +35,19 @@ struct Home {
     std::string gamertag, real_name, email;
     SDL_Texture *avatar = nullptr;  // round gamerpic, may be null
     std::vector<ConsoleTile> consoles;
-    int focus = 1;                  // 0 = Sign out button, 1.. = consoles[focus - 1]
+    int focus = 1;                  // -1 = Settings, 0 = Sign out, 1.. = consoles[focus - 1]
     bool confirm_sign_out = false;  // dialog shown
     int dialog_focus = 1;           // 0 = Sign out, 1 = Cancel
 };
 
 void home(ui::Ui &ui, const Home &h);
+
+struct SettingRow {
+    std::string label, value, help;
+};
+
+// Settings: rows of label / value (Left/Right changes the focused one).
+void settings(ui::Ui &ui, const std::vector<SettingRow> &rows, int focus);
 
 // In-stream menu drawn over the video (transparent elsewhere). focus: 0 Resume, 1 Disconnect, 2 Quit.
 void stream_menu(ui::Ui &ui, int focus);

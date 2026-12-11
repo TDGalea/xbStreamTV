@@ -22,7 +22,7 @@ const json kDeviceInfo = {
                           {"httpEnvironment", "prod"}, {"sdkInstallId", ""}}}}},
     {"dev", {{"hw", {{"make", "Microsoft"}, {"model", "Surface Pro"}, {"sdktype", "native"}}},
              {"os", {{"name", "Windows 11"}, {"ver", "22631.2715"}, {"platform", "desktop"}}},
-             {"displayInfo", {{"dimensions", {{"widthInPixels", 1920}, {"heightInPixels", 1080}}},
+             {"displayInfo", {{"dimensions", {{"widthInPixels", 0}, {"heightInPixels", 0}}},
                               {"pixelDensity", {{"dpiX", 1}, {"dpiY", 1}}}}}}}};
 
 const json kSdpConfiguration = {
@@ -90,7 +90,14 @@ bool contains_idr(const std::byte *data, size_t size) {
 
 }  // namespace
 
-Stream::Stream(Auth &auth, MediaSink &sink) : auth_(auth), sink_(sink) {
+json Stream::device_info() const {
+    json d = kDeviceInfo;
+    d["dev"]["displayInfo"]["dimensions"] = {{"widthInPixels", options_.width}, {"heightInPixels", options_.height}};
+    return d;
+}
+
+Stream::Stream(Auth &auth, MediaSink &sink, StreamOptions options)
+    : auth_(auth), sink_(sink), options_(std::move(options)) {
     base_ = auth_.xhome().base_uri;
     while (!base_.empty() && base_.back() == '/') base_.pop_back();
 }
@@ -135,9 +142,9 @@ void Stream::start(const std::string &server_id) {
     json body = {{"titleId", ""}, {"systemUpdateGroup", ""}, {"clientSessionId", ""},
                  {"settings", {{"nanoVersion", "V3;WebrtcTransport.dll"}, {"enableTextToSpeech", false},
                                {"highContrast", 0}, {"locale", "en-GB"}, {"useIceConnection", false},
-                               {"timezoneOffsetMinutes", 0}, {"sdkType", "web"}, {"osName", "windows"}}},
+                               {"timezoneOffsetMinutes", 0}, {"sdkType", "web"}, {"osName", options_.os_name}}},
                  {"serverId", server_id}, {"fallbackRegionNames", json::array()}};
-    Response r = api("POST", "v5/sessions/home/play", body, {{"X-MS-Device-Info", kDeviceInfo.dump()}});
+    Response r = api("POST", "v5/sessions/home/play", body, {{"X-MS-Device-Info", device_info().dump()}});
     if (!r.ok()) throw std::runtime_error("Session start failed (" + std::to_string(r.status) + "): " + r.body);
     session_path_ = r.json_body().value("sessionPath", "");
     running_ = true;
@@ -351,8 +358,15 @@ void Stream::send_gamepad(uint16_t buttons) {
     input_->send(b);
 }
 
+// REMB to the console: the receiver's estimate of the bandwidth available, which the encoder keeps under.
+void Stream::send_bitrate_cap() {
+    if (options_.max_kbps && video_ && video_->isOpen()) video_->requestBitrate(options_.max_kbps * 1000);
+}
+
 void Stream::after_handshake() {
-    LOGI("stream", "Handshake acknowledged; authorising control channel");
+    LOGI("stream", "Handshake acknowledged; authorising control channel (os %s, cap %u kbit/s)",
+         options_.os_name.c_str(), options_.max_kbps);
+    send_bitrate_cap();
     send_text(control_, json{{"message", "authorizationRequest"},
                              {"accessKey", "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"}}.dump());
     // Gamepad 0 is the TV remote (a virtual controller); the console's own controllers are separate.
@@ -370,9 +384,10 @@ void Stream::after_handshake() {
     send_text(message_, message("/streaming/characteristics/touchinputenabledchanged", {{"touchInputEnabled", false}}));
     send_text(message_, message("/streaming/characteristics/clientdevicecapabilities", json::object()));
     send_text(message_, message("/streaming/characteristics/dimensionschanged",
-                                {{"horizontal", 1920}, {"vertical", 1080}, {"preferredWidth", 1920},
-                                 {"preferredHeight", 1080}, {"safeAreaLeft", 0}, {"safeAreaTop", 0},
-                                 {"safeAreaRight", 1920}, {"safeAreaBottom", 1080},
+                                {{"horizontal", options_.width}, {"vertical", options_.height},
+                                 {"preferredWidth", options_.width}, {"preferredHeight", options_.height},
+                                 {"safeAreaLeft", 0}, {"safeAreaTop", 0}, {"safeAreaRight", options_.width},
+                                 {"safeAreaBottom", options_.height},
                                  {"supportsCustomResolution", true}}));
     handshake_done_ = true;
 }
@@ -397,6 +412,7 @@ void Stream::background_loop() {
             continue;
         }
         if (handshake_done_) send_text(control_, json{{"message", "videoKeyframeRequested"}, {"ifrRequested", true}}.dump());
+        send_bitrate_cap();
         if (std::chrono::steady_clock::now() - last_keepalive > 30s) {
             Response r = api("POST", session_path_ + "/keepalive");
             LOGI("stream", "Keepalive -> %ld", r.status);

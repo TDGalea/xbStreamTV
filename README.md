@@ -85,3 +85,7 @@ While streaming the remote is a second controller:
 | 0 | Xbox button (the remote's Guide key never reaches apps) |
 | CH+ / CH− | Menu / View |
 | Exit | In-app menu: Resume, Disconnect, Quit app |
+
+Settings (start screen → Settings): maximum bitrate (Auto ≈ 13 Mbit/s, or 20–5 Mbit/s, sent to the
+console as REMB) and the audio buffer (20–100 ms). The console fixes resolution (1080p) and frame
+rate (60): reporting a phone or a 720p display made no difference in testing.

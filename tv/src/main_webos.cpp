@@ -55,18 +55,13 @@ void app_setup() {
 // Feeds H.264 access units to the hardware decoder. Opens the decoder on the first keyframe.
 class Ss4sSink : public MediaSink {
 public:
-    explicit Ss4sSink(SS4S_Player *player) : player_(player) {
-        // Target NDL buffer: conf/audio_target_ms (tunable on the TV without a rebuild),
-        // else $XS_AUDIO_TARGET_MS, else the default.
-        int target_ms = 40;
-        if (const char *e = getenv("XS_AUDIO_TARGET_MS")) target_ms = atoi(e);
-        if (FILE *f = fopen("conf/audio_target_ms", "r")) {
-            if (fscanf(f, "%d", &target_ms) != 1) target_ms = 40;
-            fclose(f);
-        }
-        audio_target_bytes_ = static_cast<unsigned>(target_ms) * AudioDecoder::kSampleRate / 1000 *
+    explicit Ss4sSink(SS4S_Player *player) : player_(player) { set_audio_target_ms(40); }
+
+    // Target NDL audio buffer; set before a stream starts.
+    void set_audio_target_ms(int ms) {
+        audio_target_bytes_ = static_cast<unsigned>(ms) * AudioDecoder::kSampleRate / 1000 *
                               AudioDecoder::kChannels * sizeof(int16_t);
-        LOGI("audio", "Target NDL audio buffer: %d ms", target_ms);
+        LOGI("audio", "Target NDL audio buffer: %d ms", ms);
     }
 
     void video_frame(const std::byte *data, size_t size, bool keyframe, uint32_t) override {
@@ -267,19 +262,62 @@ uint16_t pad_button(SDL_Scancode sc) {
     }
 }
 
+// User settings, saved as conf/settings.json.
+struct Settings {
+    static constexpr unsigned kBitrates[] = {0, 20000, 15000, 10000, 8000, 5000};  // kbit/s; 0 = Auto
+    static constexpr int kAudio[] = {20, 40, 60, 80, 100};                         // ms
+    int bitrate = 0;  // index into kBitrates
+    int audio = 1;    // index into kAudio
+
+    void load(const std::string &path) {
+        FILE *f = fopen(path.c_str(), "r");
+        if (!f) return;
+        std::string text;
+        char buf[1024];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+        fclose(f);
+        json j = json::parse(text, nullptr, false);
+        if (!j.is_object()) return;
+        unsigned kbps = j.value("max_kbps", 0u);
+        int ms = j.value("audio_buffer_ms", 40);
+        for (int i = 0; i < 6; i++)
+            if (kBitrates[i] == kbps) bitrate = i;
+        for (int i = 0; i < 5; i++)
+            if (kAudio[i] == ms) audio = i;
+    }
+    void save(const std::string &path) const {
+        std::string text = json{{"max_kbps", kBitrates[bitrate]}, {"audio_buffer_ms", kAudio[audio]}}.dump(2);
+        if (FILE *f = fopen(path.c_str(), "w")) {
+            fwrite(text.data(), 1, text.size(), f);
+            fclose(f);
+        }
+    }
+    std::vector<screens::SettingRow> rows() const {
+        std::string b = kBitrates[bitrate] ? std::to_string(kBitrates[bitrate] / 1000) + " Mbit/s" : "Auto";
+        return {{"Maximum bitrate", b,
+                 "Lower it if the picture stutters or breaks up on WiFi. Auto is about 13 Mbit/s."},
+                {"Audio buffer", std::to_string(kAudio[audio]) + " ms",
+                 "Raise it if you hear crackles; lower means less audio delay."}};
+    }
+};
+
 const char *kRetryHint = "OK  Try again          BACK  Back";
 
 // Screens, and a worker thread for the slow parts (sign-in, profile, starting a session).
 // The main thread owns SDL: it draws the current screen and handles the remote.
 class App {
 public:
-    App(Auth &auth, Ss4sSink &sink, ui::Ui &ui) : auth_(auth), sink_(sink), ui_(ui) {}
+    App(Auth &auth, Ss4sSink &sink, ui::Ui &ui, std::string settings_path)
+        : auth_(auth), sink_(sink), ui_(ui), settings_path_(std::move(settings_path)) {
+        settings_.load(settings_path_);
+    }
     ~App() {
         shutdown();
         if (avatar_) SDL_DestroyTexture(avatar_);
     }
 
-    enum class Screen { SignIn, Busy, Home, Streaming, Error };
+    enum class Screen { SignIn, Busy, Home, Settings, Streaming, Error };
 
     // Sign in if needed, then load the profile and consoles and show the start screen.
     void load_home() {
@@ -388,6 +426,21 @@ private:
                 break;
             case Screen::Home:
                 home_key(k);
+                break;
+            case Screen::Settings:
+                if (k == Key::Up) settings_focus_ = 0;
+                else if (k == Key::Down) settings_focus_ = 1;
+                else if (k == Key::Left || k == Key::Right) {
+                    int d = k == Key::Right ? 1 : -1;
+                    int &v = settings_focus_ == 0 ? settings_.bitrate : settings_.audio;
+                    int n = settings_focus_ == 0 ? 6 : 5;
+                    v = std::clamp(v + d, 0, n - 1);
+                } else if (k == Key::Back || k == Key::Exit || k == Key::Ok) {
+                    settings_.save(settings_path_);
+                    LOGI("main", "Settings saved: max %u kbit/s, audio %d ms", Settings::kBitrates[settings_.bitrate],
+                         Settings::kAudio[settings_.audio]);
+                    set_screen(Screen::Home);
+                }
                 break;
             case Screen::Streaming:  // only reached with the in-stream menu open
                 if (k == Key::Up) menu_focus_ = std::max(0, menu_focus_ - 1);
@@ -516,21 +569,26 @@ private:
         switch (k) {
             case Key::Left:
                 if (h.focus >= 1 && (h.focus - 1) % screens::kConsoleColumns > 0) h.focus--;
-                else h.focus = 0;  // leftmost tile -> Sign out
+                else if (h.focus >= 1) h.focus = -1;  // leftmost tile -> Settings
                 break;
             case Key::Right:
-                if (h.focus == 0) h.focus = n > 0 ? 1 : 0;
+                if (h.focus <= 0) h.focus = n > 0 ? 1 : h.focus;
                 else if ((h.focus - 1) % screens::kConsoleColumns < screens::kConsoleColumns - 1 && h.focus < n)
                     h.focus++;
                 break;
             case Key::Up:
-                if (h.focus > screens::kConsoleColumns) h.focus -= screens::kConsoleColumns;
+                if (h.focus == 0) h.focus = -1;
+                else if (h.focus > screens::kConsoleColumns) h.focus -= screens::kConsoleColumns;
                 break;
             case Key::Down:
-                if (h.focus >= 1 && h.focus + screens::kConsoleColumns <= n) h.focus += screens::kConsoleColumns;
+                if (h.focus == -1) h.focus = 0;
+                else if (h.focus >= 1 && h.focus + screens::kConsoleColumns <= n) h.focus += screens::kConsoleColumns;
                 break;
             case Key::Ok:
-                if (h.focus == 0) {
+                if (h.focus == -1) {
+                    screen_ = Screen::Settings;
+                    settings_focus_ = 0;
+                } else if (h.focus == 0) {
                     h.confirm_sign_out = true;
                     h.dialog_focus = 1;
                 } else if (h.focus <= n) {
@@ -628,7 +686,10 @@ private:
 
     // Worker: start a session on console `c` -> Streaming.
     void job_connect(const Console &c) {
-        auto stream = std::make_unique<Stream>(auth_, sink_);
+        StreamOptions opts;
+        opts.max_kbps = Settings::kBitrates[settings_.bitrate];
+        sink_.set_audio_target_ms(Settings::kAudio[settings_.audio]);
+        auto stream = std::make_unique<Stream>(auth_, sink_, opts);
         Stream *sp = stream.get();
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -729,6 +790,10 @@ private:
                 screens::home(ui_, h);
                 break;
             }
+            case Screen::Settings:
+                lock.unlock();
+                screens::settings(ui_, settings_.rows(), settings_focus_);
+                break;
             case Screen::Error: {
                 std::string title = err_title_, msg = err_msg_, hint = err_hint_;
                 lock.unlock();
@@ -805,6 +870,9 @@ private:
     std::atomic<bool> cancel_{false}, quit_{false}, after_cancel_{false}, rejected_{false};
     bool drew_transparent_ = false;
     std::chrono::steady_clock::time_point last_stats_{}, last_refresh_{};
+    std::string settings_path_;
+    Settings settings_;
+    int settings_focus_ = 0;
     static constexpr auto kMinHold = std::chrono::milliseconds(150);
     uint16_t pad_buttons_ = 0, pending_release_ = 0;
     std::chrono::steady_clock::time_point pressed_at_[16]{};
@@ -860,7 +928,7 @@ int main(int argc, char *argv[]) {
             logo = ui.load_image(bytes, false);
         }
         screens::set_logo(logo);
-        App app(auth, sink, ui);
+        App app(auth, sink, ui, home + "/conf/settings.json");
         app.load_home();
         auto t0 = std::chrono::steady_clock::now();
         while (app.tick(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()))

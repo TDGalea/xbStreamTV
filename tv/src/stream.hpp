@@ -46,9 +46,15 @@ constexpr uint16_t kNexus = 2, kMenu = 4, kView = 8, kA = 16, kB = 32, kX = 64, 
                    kLeft = 1024, kRight = 2048, kLB = 4096, kRB = 8192, kLS = 16384, kRS = 32768;
 }
 
+struct StreamOptions {
+    std::string os_name = "windows";  // device type reported to the console (affects resolution)
+    unsigned max_kbps = 0;            // video bitrate cap sent as REMB; 0 = no cap
+    int width = 1920, height = 1080;  // display size reported to the console
+};
+
 class Stream {
 public:
-    Stream(Auth &auth, MediaSink &sink);
+    Stream(Auth &auth, MediaSink &sink, StreamOptions options = {});
     ~Stream();
 
     std::vector<Console> list_consoles();
@@ -103,6 +109,9 @@ private:
     std::shared_ptr<RtpRecovery> recovery_;
     std::atomic<bool> running_{false}, ended_{false}, cancelled_{false};
     std::atomic<uint32_t> input_seq_{1};
+    StreamOptions options_;
+    void send_bitrate_cap();
+    nlohmann::json device_info() const;
     rtc::binary input_header(uint16_t report_type, size_t total);
     std::atomic<EndReason> end_reason_{EndReason::None};
     void end(EndReason why);
