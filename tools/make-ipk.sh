@@ -41,14 +41,16 @@ webOS-Packager-Version: x.y.x
 EOF
 
 tarflags=(--owner=0 --group=0 --numeric-owner --sort=name)
-tar czf "$work/control.tar.gz" "${tarflags[@]}" -C "$work/control" .
+tar czf "$work/control.tar.gz" "${tarflags[@]}" -C "$work/control" control
 # conf/ holds the app's own files (sign-in tokens). Apps run as their own uid in group 5000,
 # so ship it root:5000 1770: the app can create files there, other apps can't delete them.
 conf="usr/palm/applications/$id/conf"
 mkdir -p "$work/data/$conf"
 chmod 1770 "$work/data/$conf"
-tar cf "$work/data.tar" "${tarflags[@]}" --exclude="./$conf" -C "$work/data" .
-tar rf "$work/data.tar" --owner=0 --group=5000 --numeric-owner --no-recursion -C "$work/data" "./$conf"
+# Member names without a leading "./" (as Moonlight's packages have): webosbrew's checks look
+# entries up by plain name.
+tar cf "$work/data.tar" "${tarflags[@]}" --exclude="$conf" -C "$work/data" usr
+tar rf "$work/data.tar" --owner=0 --group=5000 --numeric-owner --no-recursion -C "$work/data" "$conf"
 gzip -n "$work/data.tar"
 echo "2.0" > "$work/debian-binary"
 
