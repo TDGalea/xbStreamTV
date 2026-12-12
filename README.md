@@ -35,7 +35,7 @@ Having a controller connected to the Xbox still works; just be sure to start the
 
 1. Download the `.ipk` from the [latest release](https://github.com/TDGalea/xbStreamTV/releases/latest).
 2. Install it with [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop), or with
-   `ares-install com.tdgalea.xbstreamtv_<version>_arm.ipk` from the webOS CLI.
+   `ares-install uk.co.tdgalea.xbstreamtv_<version>_arm.ipk` from the webOS CLI.
 3. Open xbStreamTV and sign in by scanning the QR code (or entering the code at https://microsoft.com/link).
 
 If something goes wrong, the app's log is at `/tmp/xbstreamtv.log` on the TV.
@@ -109,7 +109,7 @@ cmake -S tv -B build/tv-webos -G Ninja -DCMAKE_TOOLCHAIN_FILE=$TC/share/buildroo
 cmake --build build/tv-webos --target xbstreamtv
 tools/stage-app.sh 0.2.0 xbstreamtv                                 # -> build/stage
 tools/make-ipk.sh build/stage build                                 # -> build/*.ipk
-tools/tv-install.sh build/com.tdgalea.xbstreamtv_0.2.0_arm.ipk      # needs `ssh tv`
+tools/tv-install.sh build/uk.co.tdgalea.xbstreamtv_0.2.0_arm.ipk      # needs `ssh tv`
 ```
 
 webOS notes learned the hard way:
