@@ -50,17 +50,20 @@ jobs:
           cmake --build build/tv-webos --target xbstreamtv
           tools/stage-app.sh "${{ steps.version.outputs.version }}" xbstreamtv
           tools/make-ipk.sh build/stage build
-          ls -l build/*.ipk
+          tools/make-manifest.sh build/*.ipk build
+          ls -l build/*.ipk build/*.manifest.json
 
       - uses: actions/upload-artifact@v4
         with:
           name: ipk
-          path: build/*.ipk
+          path: |
+            build/*.ipk
+            build/*.manifest.json
 
       - name: Draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" build/*.ipk --draft --title "xbStreamTV $GITHUB_REF_NAME" \
+          gh release create "$GITHUB_REF_NAME" build/*.ipk build/*.manifest.json --draft --title "xbStreamTV $GITHUB_REF_NAME" \
             --notes "See the README for installation. Release notes to follow."
