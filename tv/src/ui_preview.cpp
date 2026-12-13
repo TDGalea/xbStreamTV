@@ -17,8 +17,12 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "usage: %s <font dir> <output dir>\n", argv[0]);
         return 2;
     }
-    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, 1920, 1080, 32, SDL_PIXELFORMAT_ARGB8888);
+    // XS_PREVIEW_720=1 draws as on webOS 4 TVs: a 1280x720 surface behind a 1920x1080 logical size.
+    bool small = getenv("XS_PREVIEW_720") != nullptr;
+    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, small ? 1280 : 1920, small ? 720 : 1080, 32,
+                                                       SDL_PIXELFORMAT_ARGB8888);
     SDL_Renderer *ren = SDL_CreateSoftwareRenderer(surf);
+    SDL_RenderSetLogicalSize(ren, 1920, 1080);
     ui::Ui ui(ren, {argv[1], "/usr/share/fonts/truetype/dejavu"});
 
     // Placeholder gamerpic: a generated gradient JPEG-free PNG isn't needed; use a file if given.

@@ -134,7 +134,75 @@ Ui::Ui(SDL_Renderer *renderer, const std::vector<std::string> &font_dirs) : ren_
 }
 
 Ui::~Ui() {
-    for (auto &[k, c] : cache_) SDL_DestroyTexture(c.tex);
+    for (auto &[key, c] : cache_) SDL_DestroyTexture(c.tex);
+    for (auto &[key, t] : shapes_) SDL_DestroyTexture(t);
+}
+
+float Ui::k() const {
+    float sx = 1, sy = 1;
+    SDL_RenderGetScale(ren_, &sx, &sy);
+    return sx > 0 ? sx : 1;
+}
+
+// Logical rect whose edges land on whole output pixels.
+SDL_FRect Ui::snap(float x, float y, float w, float h) const {
+    float s = k();
+    float x0 = std::round(x * s), y0 = std::round(y * s), x1 = std::round((x + w) * s), y1 = std::round((y + h) * s);
+    return {x0 / s, y0 / s, (x1 - x0) / s, (y1 - y0) / s};
+}
+
+void Ui::fill_px(int px, int py, int pw, int ph, Color c) {
+    float s = k();
+    SDL_SetRenderDrawColor(ren_, c.r, c.g, c.b, c.a);
+    SDL_FRect r{px / s, py / s, pw / s, ph / s};
+    SDL_RenderFillRectF(ren_, &r);
+}
+
+// Anti-aliased white coverage mask, in output pixels: a rounded rect pw x ph with corner radius pr
+// or, with pt > 0, a ring pt thick around that rect (texture (pw + 2pt) x (ph + 2pt)).
+SDL_Texture *Ui::shape(int pw, int ph, int pr, int pt) {
+    std::string key = std::to_string(pw) + "x" + std::to_string(ph) + "r" + std::to_string(pr) + "t" + std::to_string(pt);
+    if (auto it = shapes_.find(key); it != shapes_.end()) return it->second;
+    if (shapes_.size() >= 96) {
+        for (auto &[k2, t] : shapes_) SDL_DestroyTexture(t);
+        shapes_.clear();
+    }
+    int W = pw + 2 * pt, H = ph + 2 * pt;
+    // Signed distance to a rounded rect centred at (cx, cy) with half size (hw, hh) and radius r.
+    auto sdf = [](double x, double y, double cx, double cy, double hw, double hh, double r) {
+        double qx = std::abs(x - cx) - (hw - r), qy = std::abs(y - cy) - (hh - r);
+        double ox = std::max(qx, 0.0), oy = std::max(qy, 0.0);
+        return std::hypot(ox, oy) + std::min(std::max(qx, qy), 0.0) - r;
+    };
+    std::vector<uint32_t> px(static_cast<size_t>(W) * H);
+    double cx = W / 2.0, cy = H / 2.0;
+    double r = std::min({double(pr), pw / 2.0, ph / 2.0});
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            double fx = x + 0.5, fy = y + 0.5;
+            double cov;
+            if (pt == 0) {
+                cov = std::clamp(0.5 - sdf(fx, fy, cx, cy, pw / 2.0, ph / 2.0, r), 0.0, 1.0);
+            } else {
+                double outer = std::clamp(0.5 - sdf(fx, fy, cx, cy, W / 2.0, H / 2.0, r + pt), 0.0, 1.0);
+                double inner = std::clamp(0.5 - sdf(fx, fy, cx, cy, pw / 2.0, ph / 2.0, r), 0.0, 1.0);
+                cov = std::max(0.0, outer - inner);
+            }
+            px[static_cast<size_t>(y) * W + x] = (uint32_t(std::lround(cov * 255)) << 24) | 0xFFFFFF;
+        }
+    SDL_Texture *t = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, W, H);
+    if (!t) return nullptr;
+    SDL_UpdateTexture(t, nullptr, px.data(), W * 4);
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    shapes_[key] = t;
+    return t;
+}
+
+void Ui::draw_shape(SDL_Texture *t, const SDL_FRect &dst, Color c) {
+    if (!t) return;
+    SDL_SetTextureColorMod(t, c.r, c.g, c.b);
+    SDL_SetTextureAlphaMod(t, c.a);
+    SDL_RenderCopyF(ren_, t, nullptr, &dst);
 }
 
 Font &Ui::font(Weight w) {
@@ -150,8 +218,8 @@ void Ui::clear(Color c) {
 
 void Ui::fill(int x, int y, int w, int h, Color c) {
     SDL_SetRenderDrawColor(ren_, c.r, c.g, c.b, c.a);
-    SDL_Rect r{x, y, w, h};
-    SDL_RenderFillRect(ren_, &r);
+    SDL_FRect r = snap(x, y, w, h);
+    SDL_RenderFillRectF(ren_, &r);
 }
 
 void Ui::outline(int x, int y, int w, int h, int t, Color c) {
@@ -162,15 +230,11 @@ void Ui::outline(int x, int y, int w, int h, int t, Color c) {
 }
 
 void Ui::rounded(int x, int y, int w, int h, int r, Color c) {
-    r = std::min({r, w / 2, h / 2});
-    fill(x, y + r, w, h - 2 * r, c);
-    // Rows of the top and bottom caps; quarter circles at the corners.
-    for (int i = 0; i < r; i++) {
-        double dy = r - i - 0.5;
-        int inset = r - static_cast<int>(std::lround(std::sqrt(std::max(0.0, double(r) * r - dy * dy))));
-        fill(x + inset, y + i, w - 2 * inset, 1, c);
-        fill(x + inset, y + h - 1 - i, w - 2 * inset, 1, c);
-    }
+    SDL_FRect d = snap(x, y, w, h);
+    float sc = k();
+    int pw = static_cast<int>(std::lround(d.w * sc)), ph = static_cast<int>(std::lround(d.h * sc));
+    if (pw <= 0 || ph <= 0) return;
+    draw_shape(shape(pw, ph, static_cast<int>(std::lround(r * sc)), 0), d, c);
 }
 
 SDL_Texture *Ui::load_image(const std::string &bytes, bool circle) {
@@ -199,34 +263,23 @@ SDL_Texture *Ui::load_image(const std::string &bytes, bool circle) {
     if (!tex) return nullptr;
     SDL_UpdateTexture(tex, nullptr, argb.data(), w * 4);
     SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);  // photos and logos are scaled to fit
     return tex;
 }
 
 void Ui::image(SDL_Texture *tex, int x, int y, int w, int h) {
-    SDL_Rect dst{x, y, w, h};
-    SDL_RenderCopy(ren_, tex, nullptr, &dst);
+    SDL_FRect dst = snap(x, y, w, h);
+    SDL_RenderCopyF(ren_, tex, nullptr, &dst);
 }
 
 void Ui::focus_ring(int x, int y, int w, int h, int radius, int t, Color c) {
-    // Scanlines of the outer rounded rect, minus the inner rounded rect (the box itself).
-    auto inset = [](int row, int height, int rad) {
-        double dy = row < rad ? rad - row - 0.5 : row >= height - rad ? row - (height - rad) + 0.5 : -1;
-        if (dy < 0) return 0;
-        return rad - static_cast<int>(std::lround(std::sqrt(std::max(0.0, double(rad) * rad - dy * dy))));
-    };
-    int ox = x - t, oy = y - t, ow = w + 2 * t, oh = h + 2 * t, orad = radius + t;
-    for (int i = 0; i < oh; i++) {
-        int outer = inset(i, oh, orad);
-        int row_in = i - t;
-        if (row_in < 0 || row_in >= h) {
-            fill(ox + outer, oy + i, ow - 2 * outer, 1, c);
-        } else {
-            int inner = inset(row_in, h, radius);
-            fill(ox + outer, oy + i, (x + inner) - (ox + outer), 1, c);
-            int rx = x + w - inner;
-            fill(rx, oy + i, (ox + ow - outer) - rx, 1, c);
-        }
-    }
+    // Ring around the box (x, y, w, h): its inner edge is the box's own rounded outline.
+    SDL_FRect box = snap(x, y, w, h);
+    float sc = k();
+    int pw = static_cast<int>(std::lround(box.w * sc)), ph = static_cast<int>(std::lround(box.h * sc));
+    int pt = std::max(1, static_cast<int>(std::lround(t * sc)));
+    SDL_FRect d{box.x - pt / sc, box.y - pt / sc, box.w + 2 * pt / sc, box.h + 2 * pt / sc};
+    draw_shape(shape(pw, ph, static_cast<int>(std::lround(radius * sc)), pt), d, c);
 }
 
 void Ui::spinner(int cx, int cy, int radius, double t, Color c) {
@@ -243,7 +296,8 @@ void Ui::spinner(int cx, int cy, int radius, double t, Color c) {
     }
 }
 
-Ui::Cached &Ui::render(const std::string &s, int size, Weight w) {
+Ui::Cached &Ui::render(const std::string &s, int logical_size, Weight w) {
+    int size = std::max(1, static_cast<int>(std::lround(logical_size * k())));
     std::string key = std::to_string(size) + "/" + std::to_string(static_cast<int>(w)) + "/" + s;
     if (auto it = cache_.find(key); it != cache_.end()) {
         lru_.splice(lru_.begin(), lru_, it->second.lru);
@@ -266,18 +320,25 @@ Ui::Cached &Ui::render(const std::string &s, int size, Weight w) {
     return cache_[key] = Cached{tex, bm.w, bm.h, lru_.begin()};
 }
 
-int Ui::measure(const std::string &s, int size, Weight w) { return font(w).layout(s, size, true).w; }
+int Ui::measure(const std::string &s, int size, Weight w) {
+    float sc = k();
+    int ps = std::max(1, static_cast<int>(std::lround(size * sc)));
+    return static_cast<int>(std::lround(font(w).layout(s, ps, true).w / sc));
+}
 
 int Ui::text(const std::string &s, int x, int y, int size, Color c, Weight w, Align align) {
     if (s.empty()) return 0;
     Cached &t = render(s, size, w);
-    if (align == Align::Center) x -= t.w / 2;
-    else if (align == Align::Right) x -= t.w;
+    float sc = k();
+    float lw = t.w / sc;  // texture is in output pixels
+    float lx = x;
+    if (align == Align::Center) lx -= lw / 2;
+    else if (align == Align::Right) lx -= lw;
     SDL_SetTextureColorMod(t.tex, c.r, c.g, c.b);
     SDL_SetTextureAlphaMod(t.tex, c.a);
-    SDL_Rect dst{x, y, t.w, t.h};
-    SDL_RenderCopy(ren_, t.tex, nullptr, &dst);
-    return t.w;
+    SDL_FRect dst{std::round(lx * sc) / sc, std::round(y * sc) / sc, lw, t.h / sc};
+    SDL_RenderCopyF(ren_, t.tex, nullptr, &dst);
+    return static_cast<int>(std::lround(lw));
 }
 
 bool Ui::qr(const std::string &data, int x, int y, int size) {
@@ -287,14 +348,18 @@ bool Ui::qr(const std::string &data, int x, int y, int size) {
         return false;
     int n = qrcodegen_getSize(code.data());
     int quiet = 3;
-    int module = size / (n + 2 * quiet);  // whole pixels per module keeps it crisp
-    int side = module * (n + 2 * quiet);
-    int ox = x + (size - side) / 2, oy = y + (size - side) / 2;
     rounded(x, y, size, size, 16, colors::kWhite);
+    // Whole output pixels per module keeps it crisp at any scale.
+    float sc = k();
+    int psize = static_cast<int>(size * sc);
+    int module = psize / (n + 2 * quiet);
+    int side = module * (n + 2 * quiet);
+    int ox = static_cast<int>(std::lround(x * sc)) + (psize - side) / 2;
+    int oy = static_cast<int>(std::lround(y * sc)) + (psize - side) / 2;
     for (int r = 0; r < n; r++)
         for (int c = 0; c < n; c++)
             if (qrcodegen_getModule(code.data(), c, r))
-                fill(ox + (quiet + c) * module, oy + (quiet + r) * module, module, module, colors::kBlack);
+                fill_px(ox + (quiet + c) * module, oy + (quiet + r) * module, module, module, colors::kBlack);
     return true;
 }
 

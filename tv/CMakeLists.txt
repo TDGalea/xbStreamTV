@@ -97,6 +97,10 @@ target_link_options(decode_test PRIVATE -Wl,--disable-new-dtags)
 add_executable(xbstreamtv src/main_webos.cpp)
 target_link_libraries(xbstreamtv PRIVATE xs_core xs_ui ss4s SDL2 ${CMAKE_DL_LIBS})
 # The output modules are loaded at runtime (by webOS version); build the ones we ship.
-add_dependencies(xbstreamtv ss4s-module-ndl-webos4 ss4s-module-ndl-webos5)
+# Every output module the app ships (tools/stage-app.sh); the app picks one per webOS version.
+set(XS_SS4S_MODULES ndl-webos5 ndl-webos4 ndl-esplayer lgnc smp-webos smp-webos4 smp-webos3 pulse alsa sdl)
+foreach (m ${XS_SS4S_MODULES})
+    add_dependencies(xbstreamtv ss4s-module-${m})
+endforeach ()
 # Static C++ runtime: the TV's libstdc++ is from GCC 6, we build with GCC 16.
 target_link_options(xbstreamtv PRIVATE -Wl,--disable-new-dtags -static-libstdc++ -static-libgcc)

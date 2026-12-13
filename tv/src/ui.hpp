@@ -74,6 +74,15 @@ private:
         std::list<std::string>::iterator lru;
     };
     Font &font(Weight w);
+    // Pixels per logical unit: the renderer's scale (2/3 on webOS 4, whose UI plane is 1280x720
+    // behind our 1920x1080 logical size). Text and shapes are rasterised at real pixel size and
+    // placed on whole pixels, so the scaler never drops rows of an anti-aliased edge.
+    float k() const;
+    SDL_FRect snap(float x, float y, float w, float h) const;
+    void fill_px(int px, int py, int pw, int ph, Color c);
+    SDL_Texture *shape(int pw, int ph, int pr, int pt);  // rounded rect (pt = 0) or ring of thickness pt
+    void draw_shape(SDL_Texture *t, const SDL_FRect &dst, Color c);
+    std::unordered_map<std::string, SDL_Texture *> shapes_;
     Cached &render(const std::string &s, int size, Weight w);
 
     SDL_Renderer *ren_;

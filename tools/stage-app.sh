@@ -36,9 +36,10 @@ PY
 cp "$build/$program" "$stage/bin/"
 "$tc/bin/arm-webos-linux-gnueabi-strip" "$stage/bin/$program"
 
-# SS4S video/audio output modules; SS4S picks one by webOS version (os_version in the ini).
+# SS4S video/audio output modules; the app picks them by webOS version (os_version in the ini).
+# Keep in step with XS_SS4S_MODULES in tv/CMakeLists.txt.
 # Only modules we ship may be listed, or SS4S can pick one that isn't there.
-modules=(ndl-webos5 ndl-webos4)
+modules=(ndl-webos5 ndl-webos4 ndl-esplayer lgnc smp-webos smp-webos4 smp-webos3 pulse alsa sdl)
 for m in "${modules[@]}"; do cp "$build/ss4s/modules/lib/ss4s-$m.so" "$stage/lib/"; done
 python3 - "$build/ss4s/modules/lib/ss4s_modules.ini" "$stage/lib/ss4s_modules.ini" "${modules[@]}" <<'PY'
 import sys
