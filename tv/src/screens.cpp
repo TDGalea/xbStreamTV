@@ -128,7 +128,7 @@ void sign_in(Ui &ui, const SignIn &s, double t) {
                  secs % 60);
         ui.text(line, kMargin + 52, 984, 32, kDim);
     } else {
-        ui.text("Getting a code\xE2\x80\xA6", kMargin, 984, 32, kDim);
+        ui.text("Getting a code...", kMargin, 984, 32, kDim);
     }
     footer_hint(ui, "BACK", "Exit");
 }

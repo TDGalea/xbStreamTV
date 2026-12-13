@@ -637,7 +637,7 @@ private:
                     std::lock_guard<std::mutex> lock(m_);
                     cancel_ = true;
                     if (stream_) stream_->cancel();
-                    busy_title_ = "Cancelling\xE2\x80\xA6";
+                    busy_title_ = "Cancelling...";
                     busy_detail_.clear();
                     after_cancel_ = true;
                 }
