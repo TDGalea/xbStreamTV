@@ -1,7 +1,7 @@
 # xbStreamTV
 
-Stream your Xbox One / Series S/X to your TV over the network.
-Based upon [Greenlight](https://github.com/unknownskl/greenlight) for Linux and [Moonlight for webOS](https://github.com/mariotaku/moonlight-tv).
+Stream your Xbox One / Series S/X to your TV over the network.  
+Based upon [Greenlight](https://github.com/unknownskl/greenlight) for Linux and [Moonlight for webOS](https://github.com/mariotaku/moonlight-tv).  
 And when I say based on, I mean...
 
 <img width="480" height="480" alt="GreenMoonLight" src="https://github.com/user-attachments/assets/49b226a0-645e-4660-bee1-09567c7d3621" />
